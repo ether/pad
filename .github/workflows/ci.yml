@@ -5,6 +5,9 @@ on:
   push:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   # Lint runs on a single OS — rustfmt is byte-identical across
   # platforms and clippy doesn't catch additional issues on macOS or
