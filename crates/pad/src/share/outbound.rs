@@ -52,6 +52,13 @@ impl OutboundQueue {
         Ok(())
     }
 
+    /// [`Self::send`], ignoring a closed network task: the App notices the
+    /// task has ended on its next tick and stops sharing, with the task's
+    /// reason. The edit is already in the buffer either way.
+    pub fn send_edit(&mut self, cs: Changeset) {
+        let _ = self.send(cs);
+    }
+
     /// Drop the oldest pending changeset.
     pub fn ack_one(&mut self) {
         self.pending.pop_front();

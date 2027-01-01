@@ -8,6 +8,7 @@
 
 pub mod parser;
 pub mod serializer;
+pub mod units;
 
 use crate::attrib_pool::AttribPool;
 
@@ -42,6 +43,55 @@ pub struct Changeset {
 impl Changeset {
     pub fn new_len(&self) -> u32 {
         (self.old_len as i64 + self.net_delta) as u32
+    }
+
+    /// Check that the ops agree with the header and the char bank, the way
+    /// Etherpad's `checkRep` does: keeps and deletes fit in `old_len`, the
+    /// inserts use the whole bank and nothing more, and `net_delta` matches
+    /// the ops. Lengths are counted in chars.
+    pub fn validate(&self) -> crate::error::Result<()> {
+        self.validate_counting(|s| s.chars().count())
+    }
+
+    /// [`Self::validate`] for a changeset as it is on the wire, where
+    /// Etherpad counts lengths in UTF-16 code units.
+    pub fn validate_utf16(&self) -> crate::error::Result<()> {
+        self.validate_counting(|s| s.encode_utf16().count())
+    }
+
+    fn validate_counting(&self, len: impl Fn(&str) -> usize) -> crate::error::Result<()> {
+        use crate::error::ClientError;
+        let (mut consumed, mut inserted, mut deleted) = (0u64, 0u64, 0u64);
+        for op in &self.ops {
+            let n = op.chars as u64;
+            match op.opcode {
+                OpCode::Keep => consumed += n,
+                OpCode::Delete => {
+                    consumed += n;
+                    deleted += n;
+                }
+                OpCode::Insert => inserted += n,
+            }
+        }
+        if consumed > self.old_len as u64 {
+            return Err(ClientError::ParseChangeset(format!(
+                "ops cover {consumed} of {} chars",
+                self.old_len
+            )));
+        }
+        let bank = len(&self.char_bank) as u64;
+        if inserted != bank {
+            return Err(ClientError::ParseChangeset(format!(
+                "inserts use {inserted} chars but the bank has {bank}"
+            )));
+        }
+        if self.net_delta != inserted as i64 - deleted as i64 {
+            return Err(ClientError::ParseChangeset(format!(
+                "header length change {} does not match ops ({inserted} in, {deleted} out)",
+                self.net_delta
+            )));
+        }
+        Ok(())
     }
 
     /// True if applying this changeset to any text-of-length-old_len is a no-op.

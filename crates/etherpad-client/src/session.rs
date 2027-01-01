@@ -162,17 +162,13 @@ impl PadSession {
         });
         if let Ok(p) = std::env::var("PAD_DIAG_LOG") {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-            {
+            if let Some(mut f) = crate::debug::open_diag_log(&p) {
                 let _ = writeln!(
                     f,
                     "[{:?}] send_changeset baseRev={} wire={} (old_len={} net_delta={})",
                     std::time::SystemTime::now(),
                     self.rev,
-                    wire,
+                    wire.escape_debug(),
                     decorated.old_len,
                     decorated.net_delta,
                 );
@@ -201,6 +197,7 @@ impl PadSession {
                     "NEW_CHANGES" => {
                         if let Some(cs_wire) = inner["changeset"].as_str() {
                             let cs = parse_changeset(cs_wire)?;
+                            cs.validate_utf16()?;
                             if let Some(rev) = inner["newRev"].as_u64() {
                                 self.rev = rev as u32;
                             }
@@ -241,16 +238,12 @@ impl PadSession {
             .ok_or_else(|| ClientError::Protocol("socket closed".into()))?;
         if let Ok(p) = std::env::var("PAD_DIAG_LOG") {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-            {
+            if let Some(mut f) = crate::debug::open_diag_log(&p) {
                 let _ = writeln!(
                     f,
                     "[{:?}] inbound msg = {}",
                     std::time::SystemTime::now(),
-                    msg
+                    msg.to_string().escape_debug()
                 );
             }
         }
@@ -271,7 +264,10 @@ impl PadSession {
             match inner["type"].as_str().unwrap_or("") {
                 "NEW_CHANGES" => {
                     if let Some(wire) = inner["changeset"].as_str() {
+                        // Etherpad counts in UTF-16 units; callers convert
+                        // with `changeset::units` against their text.
                         let cs = parse_changeset(wire)?;
+                        cs.validate_utf16()?;
                         if let Some(rev) = inner["newRev"].as_u64() {
                             self.rev = rev as u32;
                         }

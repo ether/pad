@@ -3,6 +3,7 @@ use crate::error::{ClientError, Result};
 
 /// Apply `cs` to `text`, returning the resulting `String`.
 pub fn apply(cs: &Changeset, text: &str) -> Result<String> {
+    check_fits(cs)?;
     let text_chars: Vec<char> = text.chars().collect();
     if text_chars.len() as u32 != cs.old_len {
         return Err(ClientError::ApplyChangeset(format!(
@@ -77,6 +78,8 @@ pub fn apply(cs: &Changeset, text: &str) -> Result<String> {
 /// original bank chars). The applied OUTCOME is correct; conformance fixtures
 /// (Task 14) drive any byte-level refinement.
 pub fn compose(a: &Changeset, b: &Changeset) -> Result<Changeset> {
+    check_fits(a)?;
+    check_fits(b)?;
     if a.new_len() != b.old_len {
         return Err(ClientError::ApplyChangeset(format!(
             "compose length mismatch: a.new_len={} but b.old_len={}",
@@ -85,34 +88,70 @@ pub fn compose(a: &Changeset, b: &Changeset) -> Result<Changeset> {
         )));
     }
 
+    /// A run of `a`'s output text: chars kept from the original, or chars
+    /// `a` inserted. Runs instead of one entry per char, so the memory used
+    /// follows the number of ops, not the length of the document.
     enum PostA {
-        FromOriginal,
-        FromAInsert(char),
+        /// `explicit` is false for the keep `a` leaves implicit at its end.
+        FromOriginal {
+            n: usize,
+            explicit: bool,
+        },
+        FromAInsert(Vec<char>),
     }
 
     let a_bank_chars: Vec<char> = a.char_bank.chars().collect();
     let mut a_bank_cursor = 0usize;
     let mut a_post: Vec<PostA> = Vec::new();
     let mut a_deletes: Vec<Op> = Vec::new();
+    let mut a_consumed = 0usize;
 
     for op in &a.ops {
+        let n = op.chars as usize;
         match op.opcode {
             OpCode::Keep => {
-                for _ in 0..op.chars {
-                    a_post.push(PostA::FromOriginal);
-                }
+                a_post.push(PostA::FromOriginal { n, explicit: true });
+                a_consumed += n;
             }
             OpCode::Insert => {
-                for _ in 0..op.chars {
-                    a_post.push(PostA::FromAInsert(a_bank_chars[a_bank_cursor]));
-                    a_bank_cursor += 1;
-                }
+                let chars = a_bank_chars
+                    .get(a_bank_cursor..a_bank_cursor + n)
+                    .ok_or_else(bank_overrun)?;
+                a_post.push(PostA::FromAInsert(chars.to_vec()));
+                a_bank_cursor += n;
             }
             OpCode::Delete => {
                 a_deletes.push(op.clone());
+                a_consumed += n;
             }
         }
     }
+    let tail = (a.old_len as usize).saturating_sub(a_consumed);
+    if tail > 0 {
+        a_post.push(PostA::FromOriginal {
+            n: tail,
+            explicit: false,
+        });
+    }
+
+    let keep = |n: usize| Op {
+        opcode: OpCode::Keep,
+        chars: n as u32,
+        lines: 0,
+        attribs: vec![],
+    };
+    let insert = |n: usize| Op {
+        opcode: OpCode::Insert,
+        chars: n as u32,
+        lines: 0,
+        attribs: vec![],
+    };
+    let delete = |n: usize| Op {
+        opcode: OpCode::Delete,
+        chars: n as u32,
+        lines: 0,
+        attribs: vec![],
+    };
 
     let mut out_ops: Vec<Op> = Vec::new();
     let mut out_bank = String::new();
@@ -125,60 +164,43 @@ pub fn compose(a: &Changeset, b: &Changeset) -> Result<Changeset> {
         push_op(&mut out_ops, d.clone());
     }
 
-    let mut a_post_cursor = 0usize;
+    // Position in `a_post`: run index and offset into that run.
+    let (mut run, mut off) = (0usize, 0usize);
 
     for op in &b.ops {
-        let n = op.chars as usize;
+        let mut n = op.chars as usize;
         match op.opcode {
-            OpCode::Keep => {
-                for _ in 0..n {
-                    match &a_post[a_post_cursor] {
-                        PostA::FromOriginal => {
+            OpCode::Keep | OpCode::Delete => {
+                let is_keep = op.opcode == OpCode::Keep;
+                while n > 0 {
+                    let post = a_post.get(run).ok_or_else(|| {
+                        ClientError::ApplyChangeset("compose: b runs past the end of a".into())
+                    })?;
+                    let (len, take) = match post {
+                        PostA::FromOriginal { n: len, .. } => {
+                            let take = n.min(len - off);
                             push_op(
                                 &mut out_ops,
-                                Op {
-                                    opcode: OpCode::Keep,
-                                    chars: 1,
-                                    lines: 0,
-                                    attribs: vec![],
-                                },
+                                if is_keep { keep(take) } else { delete(take) },
                             );
+                            (*len, take)
                         }
-                        PostA::FromAInsert(c) => {
-                            push_op(
-                                &mut out_ops,
-                                Op {
-                                    opcode: OpCode::Insert,
-                                    chars: 1,
-                                    lines: 0,
-                                    attribs: vec![],
-                                },
-                            );
-                            out_bank.push(*c);
+                        PostA::FromAInsert(chars) => {
+                            let take = n.min(chars.len() - off);
+                            // a inserted, b deleted: net no-op.
+                            if is_keep {
+                                push_op(&mut out_ops, insert(take));
+                                out_bank.extend(&chars[off..off + take]);
+                            }
+                            (chars.len(), take)
                         }
+                    };
+                    off += take;
+                    n -= take;
+                    if off == len {
+                        run += 1;
+                        off = 0;
                     }
-                    a_post_cursor += 1;
-                }
-            }
-            OpCode::Delete => {
-                for _ in 0..n {
-                    match &a_post[a_post_cursor] {
-                        PostA::FromOriginal => {
-                            push_op(
-                                &mut out_ops,
-                                Op {
-                                    opcode: OpCode::Delete,
-                                    chars: 1,
-                                    lines: 0,
-                                    attribs: vec![],
-                                },
-                            );
-                        }
-                        PostA::FromAInsert(_) => {
-                            // a inserted, b deleted → net no-op.
-                        }
-                    }
-                    a_post_cursor += 1;
                 }
             }
             OpCode::Insert => {
@@ -191,40 +213,30 @@ pub fn compose(a: &Changeset, b: &Changeset) -> Result<Changeset> {
                         attribs: op.attribs.clone(),
                     },
                 );
-                for _ in 0..n {
-                    out_bank.push(b_bank_chars[b_bank_cursor]);
-                    b_bank_cursor += 1;
-                }
+                let chars = b_bank_chars
+                    .get(b_bank_cursor..b_bank_cursor + n)
+                    .ok_or_else(bank_overrun)?;
+                out_bank.extend(chars);
+                b_bank_cursor += n;
             }
         }
     }
 
-    // Any trailing PostA entries are implicitly Kept.
-    while a_post_cursor < a_post.len() {
-        match &a_post[a_post_cursor] {
-            PostA::FromOriginal => push_op(
-                &mut out_ops,
-                Op {
-                    opcode: OpCode::Keep,
-                    chars: 1,
-                    lines: 0,
-                    attribs: vec![],
-                },
-            ),
-            PostA::FromAInsert(c) => {
-                push_op(
-                    &mut out_ops,
-                    Op {
-                        opcode: OpCode::Insert,
-                        chars: 1,
-                        lines: 0,
-                        attribs: vec![],
-                    },
-                );
-                out_bank.push(*c);
+    // Whatever `b` left of `a`'s explicit output is implicitly kept.
+    while let Some(post) = a_post.get(run) {
+        match post {
+            PostA::FromOriginal { n, explicit } => {
+                if *explicit && *n > off {
+                    push_op(&mut out_ops, keep(n - off));
+                }
+            }
+            PostA::FromAInsert(chars) => {
+                push_op(&mut out_ops, insert(chars.len() - off));
+                out_bank.extend(&chars[off..]);
             }
         }
-        a_post_cursor += 1;
+        run += 1;
+        off = 0;
     }
 
     let mut net_delta: i64 = 0;
@@ -244,9 +256,49 @@ pub fn compose(a: &Changeset, b: &Changeset) -> Result<Changeset> {
     })
 }
 
+fn bank_overrun() -> ClientError {
+    ClientError::ApplyChangeset("insert consumes past end of char bank".into())
+}
+
+/// Check that `cs`'s ops stay inside a text of `old_len` chars and inside
+/// its char bank, and that `net_delta` matches them, so the functions here
+/// can walk it without running off either end. Looser than
+/// [`Changeset::validate`]: chars left over in the bank are allowed.
+fn check_fits(cs: &Changeset) -> Result<()> {
+    let (mut consumed, mut inserted, mut deleted) = (0u64, 0u64, 0u64);
+    for op in &cs.ops {
+        let n = op.chars as u64;
+        match op.opcode {
+            OpCode::Keep => consumed += n,
+            OpCode::Delete => {
+                consumed += n;
+                deleted += n;
+            }
+            OpCode::Insert => inserted += n,
+        }
+    }
+    if consumed > cs.old_len as u64 {
+        return Err(ClientError::ApplyChangeset(format!(
+            "ops cover {consumed} chars of a {}-char text",
+            cs.old_len
+        )));
+    }
+    if inserted > cs.char_bank.chars().count() as u64 {
+        return Err(bank_overrun());
+    }
+    if cs.net_delta != inserted as i64 - deleted as i64 {
+        return Err(ClientError::ApplyChangeset(format!(
+            "header length change {} does not match ops ({inserted} in, {deleted} out)",
+            cs.net_delta
+        )));
+    }
+    Ok(())
+}
+
 /// Compute the inverse of `cs` with respect to `text`.
 /// `apply(inverse(cs, x), apply(cs, x)) == x` for all valid `(cs, x)`.
 pub fn inverse(cs: &Changeset, text: &str) -> Result<Changeset> {
+    check_fits(cs)?;
     let text_chars: Vec<char> = text.chars().collect();
     if text_chars.len() as u32 != cs.old_len {
         return Err(ClientError::ApplyChangeset(format!(
@@ -387,6 +439,8 @@ impl Tiebreak {
 }
 
 fn follow_impl(a: &Changeset, b: &Changeset, tiebreak: Tiebreak) -> Result<Changeset> {
+    check_fits(a)?;
+    check_fits(b)?;
     if a.old_len != b.old_len {
         return Err(ClientError::ApplyChangeset(format!(
             "follow length mismatch: {} vs {}",

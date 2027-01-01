@@ -194,16 +194,44 @@ fn xform(
     ))
 }
 
+/// How long each step of joining a pad (cookie fetch, websocket connect,
+/// handshake) may take before [`connect`] gives up.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub async fn connect(remote_base: &str, pad_id: &str) -> Result<NetworkHandles, ConnectError> {
-    let cookie = TungsteniteSocket::fetch_pad_cookie(remote_base, pad_id)
-        .await
-        .map_err(|e| ConnectError {
-            message: format!("cookie fetch: {e}"),
-        })?;
+    connect_within(remote_base, pad_id, CONNECT_TIMEOUT).await
+}
+
+/// [`connect`] with each step limited to `limit`, so a server that accepts
+/// the connection and then stalls cannot hang the caller.
+pub async fn connect_within(
+    remote_base: &str,
+    pad_id: &str,
+    limit: std::time::Duration,
+) -> Result<NetworkHandles, ConnectError> {
+    async fn step<T, E: std::fmt::Display>(
+        what: &str,
+        limit: std::time::Duration,
+        fut: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, ConnectError> {
+        match tokio::time::timeout(limit, fut).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(ConnectError {
+                message: format!("{what}: {e}"),
+            }),
+            Err(_) => Err(ConnectError {
+                message: format!("{what}: no answer within {}s", limit.as_secs_f32()),
+            }),
+        }
+    }
+    let cookie = step(
+        "cookie fetch",
+        limit,
+        TungsteniteSocket::fetch_pad_cookie(remote_base, pad_id),
+    )
+    .await?;
     let mut socket = TungsteniteSocket::new(remote_base, Some(cookie));
-    socket.connect().await.map_err(|e| ConnectError {
-        message: format!("ws connect: {e}"),
-    })?;
+    step("ws connect", limit, socket.connect()).await?;
 
     let mut session = PadSession::new(
         Box::new(socket),
@@ -213,9 +241,7 @@ pub async fn connect(remote_base: &str, pad_id: &str) -> Result<NetworkHandles, 
             protocol_version: 2,
         },
     );
-    session.handshake().await.map_err(|e| ConnectError {
-        message: format!("handshake: {e}"),
-    })?;
+    step("handshake", limit, session.handshake()).await?;
 
     Ok(spawn(session))
 }
@@ -393,14 +419,21 @@ fn spawn(session: PadSession) -> NetworkHandles {
                 }
                 _ = tokio::time::sleep_until(deadline), if ready_to_send => {
                     if let Some(next) = queue.pop_front() {
-                        let next = match crate::share::bridge::canonicalize(&next, &server_text) {
-                            Ok(next) => next,
+                        // Etherpad counts UTF-16 units; `next` stays in
+                        // chars for rebasing against `server_text`.
+                        let canonical = crate::share::bridge::canonicalize(&next, &server_text)
+                            .and_then(|next| {
+                                let wire = etherpad_client::changeset::units::chars_to_utf16(&next, &server_text)?;
+                                Ok((next, wire))
+                            });
+                        let (next, wire) = match canonical {
+                            Ok(pair) => pair,
                             Err(e) => {
                                 stop_reason = Some(format!("local edit does not fit the pad: {e}"));
                                 break;
                             }
                         };
-                        if let Err(e) = session.send_changeset(&next).await {
+                        if let Err(e) = session.send_changeset(&wire).await {
                             stop_reason = Some(format!("send failed: {e}"));
                             break;
                         }
@@ -419,15 +452,20 @@ fn spawn(session: PadSession) -> NetworkHandles {
                         Ok(etherpad_client::session::InboundEvent::Changeset(remote)) => {
                             // `remote` is based on the server text before our
                             // in-flight changeset; rebase it (and them) in
-                            // send order.
-                            match ot::apply(&remote, &server_text) {
-                                Ok(text) => server_text = text,
+                            // send order. It counts UTF-16 units; convert to
+                            // chars first.
+                            let converted = etherpad_client::changeset::units::utf16_to_chars(&remote, &server_text)
+                                .and_then(|r| Ok((ot::apply(&r, &server_text)?, r)));
+                            let mut x = match converted {
+                                Ok((text, r)) => {
+                                    server_text = text;
+                                    r
+                                }
                                 Err(e) => {
                                     stop_reason = Some(format!("remote change does not fit the pad: {e}"));
                                     break;
                                 }
-                            }
-                            let mut x = remote;
+                            };
                             for f in in_flight.iter_mut().chain(queue.iter_mut()) {
                                 match xform(&x, f) {
                                     Ok((x2, f2)) => {
@@ -890,5 +928,25 @@ mod rebase_tests {
             reason.contains("remote change does not fit"),
             "unexpected reason: {reason}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emoji_from_a_browser_is_counted_in_utf16_both_ways() {
+        let mut h = start().await;
+        // A browser inserts an emoji at the end of "hello": Etherpad counts
+        // it as two UTF-16 units.
+        h.server_sends(new_changes(1, "Z:a>2|1=4=5+2$\u{1F600}"));
+        h.app_handles_event().await;
+        assert_eq!(h.buffer, "one\nhello\u{1F600}\n");
+
+        // Type "!" after the emoji. On the wire the keep covers the emoji as
+        // two units and the old length is 12.
+        h.type_at(10, "!");
+        let sent = h.user_changes().await;
+        assert_eq!(sent.len(), 1);
+        let (base_rev, _, wire) = &sent[0];
+        assert_eq!(*base_rev, 1);
+        assert_eq!(wire, "Z:c>1|1=4=7*0+1$!");
+        assert_eq!(h.buffer, "one\nhello\u{1F600}!\n");
     }
 }

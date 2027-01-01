@@ -10,6 +10,9 @@ pub type BufferId = Uuid;
 #[derive(Debug, Serialize, Deserialize, Default)]
 struct Meta {
     file_path: Option<PathBuf>,
+    /// `file_path` made absolute and canonical, to find this sidecar again.
+    #[serde(default)]
+    canonical_path: Option<PathBuf>,
     /// Filled in by Plan 3.
     last_share_remote: Option<String>,
     last_pad_id: Option<String>,
@@ -29,32 +32,40 @@ impl SidecarHandle {
             buffer_id,
             meta: Meta::default(),
         };
-        fs::create_dir_all(sc.dir())?;
+        make_private_dir(state_root)?;
+        make_private_dir(&sc.dir())?;
         sc.flush_meta()?;
         Ok(sc)
     }
 
+    /// The sidecar for `file_path`: the one whose `meta.json` names the same
+    /// file (by canonical path), or a new one. Nothing is written next to
+    /// the file itself.
     pub fn for_file(state_root: &Path, file_path: &Path) -> anyhow::Result<Self> {
-        let pointer = sibling_meta_path(file_path);
-        let buffer_id = if pointer.exists() {
-            let raw = fs::read_to_string(&pointer)?;
-            Uuid::parse_str(raw.trim())
-                .map_err(|e| anyhow::anyhow!("invalid sibling pointer: {e}"))?
-        } else {
-            Uuid::now_v7()
-        };
+        let key = canonical(file_path);
+        let buffer_id = find_by_file(state_root, &key).unwrap_or_else(Uuid::now_v7);
         let sc = Self {
             state_root: state_root.to_path_buf(),
             buffer_id,
             meta: Meta {
                 file_path: Some(file_path.to_path_buf()),
+                canonical_path: Some(key),
                 ..Default::default()
             },
         };
-        fs::create_dir_all(sc.dir())?;
+        make_private_dir(state_root)?;
+        make_private_dir(&sc.dir())?;
         sc.flush_meta()?;
-        let _ = fs::write(&pointer, buffer_id.to_string());
         Ok(sc)
+    }
+
+    /// Delete this sidecar's directory if it holds nothing worth keeping:
+    /// no pending edits and no snapshots. Called on a clean exit.
+    pub fn remove_if_empty(&self) -> anyhow::Result<()> {
+        if is_empty_sidecar(&self.dir()) {
+            fs::remove_dir_all(self.dir())?;
+        }
+        Ok(())
     }
 
     pub fn reattach(state_root: &Path, buffer_id: &BufferId) -> anyhow::Result<Self> {
@@ -87,7 +98,18 @@ impl SidecarHandle {
         self.meta.file_path.as_deref()
     }
 
+    /// The file's absolute path when it was recorded, else
+    /// [`Self::file_path`]. Use this to find the file from another working
+    /// directory.
+    pub fn resolved_file_path(&self) -> Option<&Path> {
+        self.meta
+            .canonical_path
+            .as_deref()
+            .or(self.meta.file_path.as_deref())
+    }
+
     pub fn set_file_path(&mut self, p: PathBuf) -> anyhow::Result<()> {
+        self.meta.canonical_path = Some(canonical(&p));
         self.meta.file_path = Some(p);
         self.flush_meta()
     }
@@ -95,21 +117,33 @@ impl SidecarHandle {
     fn flush_meta(&self) -> anyhow::Result<()> {
         let path = self.dir().join("meta.json");
         let raw = serde_json::to_string_pretty(&self.meta)?;
-        fs::write(path, raw)?;
+        write_private(&path, raw.as_bytes())?;
         Ok(())
     }
 
     /// Snapshot the buffer's current text to `pre-share-<ts>.snapshot`. Called
     /// just before an `M-S` share attaches to a remote so the user can always
     /// recover their pre-share content via `pad --restore`.
+    ///
+    /// Never replaces an earlier snapshot: when one already has this
+    /// second's name, the next free second is used.
     pub fn pre_share_snapshot(&self, buf: &crate::buffer::Buffer) -> anyhow::Result<()> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = self.dir().join(format!("pre-share-{ts}.snapshot"));
-        fs::write(path, buf.text())?;
-        Ok(())
+        for n in 0..1000 {
+            let path = self.dir().join(format!("pre-share-{}.snapshot", ts + n));
+            match private_options().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    f.write_all(buf.text().as_bytes())?;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("no free pre-share snapshot name")
     }
 
     /// Snapshot the buffer's current text to `pre-merge.snapshot`. Overwrites
@@ -118,18 +152,112 @@ impl SidecarHandle {
     /// rebases.
     pub fn pre_merge_snapshot(&self, buf: &crate::buffer::Buffer) -> anyhow::Result<()> {
         let path = self.dir().join("pre-merge.snapshot");
-        fs::write(path, buf.text())?;
+        write_private(&path, buf.text().as_bytes())?;
         Ok(())
     }
 }
 
-fn sibling_meta_path(file_path: &Path) -> PathBuf {
-    let parent = file_path.parent().unwrap_or_else(|| Path::new("."));
-    let name = file_path
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "untitled".to_string());
-    parent.join(format!(".pad.{name}.meta"))
+/// `p` made absolute, with symlinks resolved where the file exists. On
+/// Windows, where `canonicalize` returns `\\?\` paths, the path is only made
+/// absolute (which also resolves `..`).
+fn canonical(p: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    }
+    if let Ok(c) = fs::canonicalize(p) {
+        return c;
+    }
+    let abs = std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    match (abs.parent(), abs.file_name()) {
+        (Some(dir), Some(name)) => fs::canonicalize(dir)
+            .map(|d| d.join(name))
+            .unwrap_or(abs.clone()),
+        _ => abs,
+    }
+}
+
+/// The sidecar under `state_root` whose meta names `key`, newest first.
+fn find_by_file(state_root: &Path, key: &Path) -> Option<Uuid> {
+    let mut found: Vec<Uuid> = fs::read_dir(state_root)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .filter_map(|e| {
+            let id = Uuid::parse_str(e.file_name().to_str()?).ok()?;
+            let raw = fs::read_to_string(e.path().join("meta.json")).ok()?;
+            let meta: Meta = serde_json::from_str(&raw).ok()?;
+            (meta.canonical_path.as_deref() == Some(key)).then_some(id)
+        })
+        .collect();
+    found.sort();
+    found.pop()
+}
+
+fn is_empty_sidecar(dir: &Path) -> bool {
+    let log_empty = fs::metadata(dir.join("pending.log")).map_or(true, |m| m.len() == 0);
+    let has_snapshot = fs::read_dir(dir).is_ok_and(|entries| {
+        entries
+            .filter_map(|e| e.ok())
+            .any(|e| e.file_name().to_string_lossy().ends_with(".snapshot"))
+    });
+    log_empty && !has_snapshot
+}
+
+/// Remove sidecars under `state_root` that hold nothing (no pending edits,
+/// no snapshots) and have not changed for a day, left by sessions that
+/// ended without cleaning up. Sidecars with content are kept for
+/// `pad --recover` / `pad --restore`.
+pub fn prune_empty(state_root: &Path) {
+    let Ok(entries) = fs::read_dir(state_root) else {
+        return;
+    };
+    let day = std::time::Duration::from_secs(24 * 60 * 60);
+    for e in entries.filter_map(|e| e.ok()) {
+        let path = e.path();
+        let is_sidecar = e
+            .file_name()
+            .to_str()
+            .is_some_and(|n| Uuid::parse_str(n).is_ok());
+        let old = fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > day);
+        if is_sidecar && path.is_dir() && old && is_empty_sidecar(&path) {
+            let _ = fs::remove_dir_all(&path);
+        }
+    }
+}
+
+/// Create `dir` (and parents) readable by the user only.
+fn make_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}
+
+/// Open options that create files readable by the user only.
+fn private_options() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut o = OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        o.mode(0o600);
+    }
+    o
+}
+
+fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    let mut f = private_options()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)?;
+    f.write_all(data)
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -158,7 +286,7 @@ impl PendingLog {
         // `.truncate(false)` makes clippy's `suspicious_open_options`
         // happy and codifies intent: existing log content survives the
         // open (we only zero it explicitly via `truncate()` below).
-        let mut file = OpenOptions::new()
+        let mut file = private_options()
             .create(true)
             .write(true)
             .truncate(false)

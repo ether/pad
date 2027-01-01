@@ -12,7 +12,13 @@ pub fn parse_pad_url(s: &str) -> anyhow::Result<ParsedPadUrl> {
     let Some(rest) = path.strip_prefix("/p/") else {
         anyhow::bail!("URL path doesn't start with /p/");
     };
-    let pad_id = rest.split('/').next().unwrap_or("").to_string();
+    // The URL carries the pad id percent-encoded; the server expects it
+    // decoded.
+    let raw = rest.split('/').next().unwrap_or("");
+    let pad_id = percent_encoding::percent_decode_str(raw)
+        .decode_utf8()
+        .map_err(|e| anyhow::anyhow!("pad id is not UTF-8: {e}"))?
+        .into_owned();
     if pad_id.is_empty() {
         anyhow::bail!("pad id is empty");
     }
