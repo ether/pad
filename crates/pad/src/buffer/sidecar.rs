@@ -102,14 +102,26 @@ impl SidecarHandle {
     /// Snapshot the buffer's current text to `pre-share-<ts>.snapshot`. Called
     /// just before an `M-S` share attaches to a remote so the user can always
     /// recover their pre-share content via `pad --restore`.
+    ///
+    /// Never replaces an earlier snapshot: when one already has this
+    /// second's name, the next free second is used.
     pub fn pre_share_snapshot(&self, buf: &crate::buffer::Buffer) -> anyhow::Result<()> {
         let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let path = self.dir().join(format!("pre-share-{ts}.snapshot"));
-        fs::write(path, buf.text())?;
-        Ok(())
+        for n in 0..1000 {
+            let path = self.dir().join(format!("pre-share-{}.snapshot", ts + n));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(mut f) => {
+                    f.write_all(buf.text().as_bytes())?;
+                    return Ok(());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        anyhow::bail!("no free pre-share snapshot name")
     }
 
     /// Snapshot the buffer's current text to `pre-merge.snapshot`. Overwrites

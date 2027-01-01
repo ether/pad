@@ -59,7 +59,12 @@ impl Tui {
     /// Set the host terminal's window title via OSC 2. Most terminals honour
     /// this; a few (e.g. Linux console) silently ignore.
     pub fn set_title(&mut self, title: &str) -> anyhow::Result<()> {
-        execute!(std::io::stdout(), SetTitle(title))?;
+        // A title is written inside an OSC sequence; a control char in it
+        // (from a file name, say) would end that sequence early.
+        execute!(
+            std::io::stdout(),
+            SetTitle(crate::tui::sanitize::for_message(title))
+        )?;
         Ok(())
     }
 

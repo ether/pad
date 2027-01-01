@@ -163,12 +163,19 @@ pub fn run_restore(state_root: &Path) -> anyhow::Result<()> {
         return Ok(());
     }
     let chosen = pick(&snaps, input)?;
-    let contents = fs::read_to_string(&chosen.path)?;
+    let contents = snapshot_for_terminal(&chosen.path)?;
     println!("Snapshot content (paste into a fresh pad with `pad` to recover):");
     println!("----------");
     println!("{contents}");
     println!("----------");
     Ok(())
+}
+
+/// A snapshot's text with control chars removed, for printing. Snapshots
+/// can hold text co-editors typed, which must not drive the terminal.
+pub fn snapshot_for_terminal(path: &Path) -> anyhow::Result<String> {
+    let contents = fs::read_to_string(path)?;
+    Ok(crate::tui::sanitize::for_terminal(&contents).into_owned())
 }
 
 pub fn run(state_root: &Path) -> anyhow::Result<()> {

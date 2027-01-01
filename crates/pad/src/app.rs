@@ -449,6 +449,10 @@ impl App {
     ///   - file:     `pad — <basename>`    e.g. `pad — README.md`
     ///   - untitled: `pad — New Buffer`
     fn window_title(&self) -> String {
+        crate::tui::sanitize::for_message(&self.raw_window_title())
+    }
+
+    fn raw_window_title(&self) -> String {
         if let Some(share) = &self.share {
             let host = url::Url::parse(&share.remote_base)
                 .ok()
@@ -597,7 +601,12 @@ impl App {
         seed_buffer_from_remote: bool,
     ) -> anyhow::Result<()> {
         let auto_show_overlay = !seed_buffer_from_remote;
-        let _ = self.sidecar.pre_share_snapshot(&self.buffer);
+        // Keep the local text from before the share. Joining has no local
+        // text, and the collision "Edit existing" path took its snapshot
+        // before it replaced the buffer.
+        if seed_with_local {
+            let _ = self.sidecar.pre_share_snapshot(&self.buffer);
+        }
 
         if seed_buffer_from_remote {
             self.buffer.replace_all_text(&handles.initial_text);
@@ -1058,5 +1067,18 @@ mod share_failure_tests {
         assert!(msg.starts_with("Could not share"), "{msg}");
         assert!(app.share.is_none());
         assert_eq!(app.buffer.text(), "keep me");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn window_title_drops_control_chars_from_the_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("a\u{7}\u{1b}]52;c;aGk=\u{7}\nb.txt");
+        std::fs::write(&path, "x").unwrap();
+        let app = App::from_mode_in(Mode::OpenFile(path), dir.path()).unwrap();
+        let title = app.window_title();
+        assert!(!title.chars().any(|c| c.is_control()), "{title:?}");
+        assert!(title.ends_with("a]52;c;aGk=b.txt"), "{title:?}");
     }
 }

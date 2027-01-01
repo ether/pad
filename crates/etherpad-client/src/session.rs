@@ -162,17 +162,13 @@ impl PadSession {
         });
         if let Ok(p) = std::env::var("PAD_DIAG_LOG") {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-            {
+            if let Some(mut f) = crate::debug::open_diag_log(&p) {
                 let _ = writeln!(
                     f,
                     "[{:?}] send_changeset baseRev={} wire={} (old_len={} net_delta={})",
                     std::time::SystemTime::now(),
                     self.rev,
-                    wire,
+                    wire.escape_debug(),
                     decorated.old_len,
                     decorated.net_delta,
                 );
@@ -242,16 +238,12 @@ impl PadSession {
             .ok_or_else(|| ClientError::Protocol("socket closed".into()))?;
         if let Ok(p) = std::env::var("PAD_DIAG_LOG") {
             use std::io::Write;
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&p)
-            {
+            if let Some(mut f) = crate::debug::open_diag_log(&p) {
                 let _ = writeln!(
                     f,
                     "[{:?}] inbound msg = {}",
                     std::time::SystemTime::now(),
-                    msg
+                    msg.to_string().escape_debug()
                 );
             }
         }

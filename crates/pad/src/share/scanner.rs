@@ -32,24 +32,48 @@ pub async fn fetch_or_fallback() -> Vec<CommunityInstance> {
         Ok(b) => b,
         Err(_) => return fallback(),
     };
+    let out = parse_instances(&body);
+    if out.is_empty() { fallback() } else { out }
+}
+
+/// The usable entries of the scanner's `instances.json`: `https://` URLs
+/// with a host and nothing after it, normalised to `https://host[:port]`.
+/// Names lose control chars, since they are printed to the terminal.
+pub fn parse_instances(body: &serde_json::Value) -> Vec<CommunityInstance> {
     let Some(arr) = body.as_array() else {
-        return fallback();
+        return Vec::new();
     };
     let mut out = Vec::new();
     for item in arr {
-        let Some(url) = item["url"].as_str() else {
+        let Some(url) = item["url"].as_str().and_then(clean_instance_url) else {
             continue;
         };
         let label = item["name"]
             .as_str()
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| url.to_string());
-        out.push(CommunityInstance {
-            url: url.to_string(),
-            label,
-        });
+            .map(crate::tui::sanitize::for_message)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| url.clone());
+        out.push(CommunityInstance { url, label });
     }
-    if out.is_empty() { fallback() } else { out }
+    out
+}
+
+fn clean_instance_url(raw: &str) -> Option<String> {
+    let u = url::Url::parse(raw).ok()?;
+    if u.scheme() != "https"
+        || !u.username().is_empty()
+        || u.password().is_some()
+        || u.query().is_some()
+        || u.fragment().is_some()
+        || !matches!(u.path(), "" | "/")
+    {
+        return None;
+    }
+    let host = u.host_str()?;
+    Some(match u.port() {
+        Some(p) => format!("https://{host}:{p}"),
+        None => format!("https://{host}"),
+    })
 }
 
 fn fallback() -> Vec<CommunityInstance> {

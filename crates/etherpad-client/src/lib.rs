@@ -7,6 +7,7 @@
 #![deny(rust_2018_idioms)]
 
 pub mod changeset;
+pub mod debug;
 pub mod error;
 pub mod ot;
 pub mod presence;
