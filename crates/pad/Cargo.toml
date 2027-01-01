@@ -70,6 +70,8 @@ libc = "0.2"
 
 [dev-dependencies]
 proptest = "1"
+etherpad-client = { path = "../etherpad-client", features = ["mock-socket"] }
+tokio = { workspace = true, features = ["test-util"] }
 expectrl = "0.9"
 criterion = { version = "0.5", features = ["html_reports"] }
 tempfile = "3"

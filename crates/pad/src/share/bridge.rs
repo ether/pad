@@ -51,6 +51,60 @@ fn char_prefix(s: &str, char_count: u32) -> &str {
     }
 }
 
+/// Rebuild `cs` (based on `old_text`) in Etherpad's canonical wire form:
+/// line counts taken from the text each op covers, multi-line runs split at
+/// their last `\n` (see [`push_run`]), adjacent runs of the same kind merged,
+/// deletes before inserts between keeps, and no trailing keep.
+///
+/// `ot::follow` works on chars only and leaves every rebased keep/delete with
+/// `lines: 0`, which Etherpad rejects ("not in canonical form"). Attributes
+/// are dropped, as everywhere in this module.
+pub fn canonicalize(cs: &Changeset, old_text: &str) -> Changeset {
+    let old: Vec<char> = old_text.chars().collect();
+    let bank: Vec<char> = cs.char_bank.chars().collect();
+    let (mut pos, mut bank_pos) = (0usize, 0usize);
+    let mut ops = Vec::new();
+    let (mut keep, mut del, mut ins) = (String::new(), String::new(), String::new());
+    let flush_changes = |ops: &mut Vec<Op>, del: &mut String, ins: &mut String| {
+        push_run(ops, OpCode::Delete, del);
+        push_run(ops, OpCode::Insert, ins);
+        del.clear();
+        ins.clear();
+    };
+    for op in &cs.ops {
+        let n = op.chars as usize;
+        match op.opcode {
+            OpCode::Keep => {
+                if !del.is_empty() || !ins.is_empty() {
+                    flush_changes(&mut ops, &mut del, &mut ins);
+                }
+                keep.extend(&old[pos..pos + n]);
+                pos += n;
+            }
+            OpCode::Delete | OpCode::Insert => {
+                if !keep.is_empty() {
+                    push_run(&mut ops, OpCode::Keep, &keep);
+                    keep.clear();
+                }
+                if matches!(op.opcode, OpCode::Delete) {
+                    del.extend(&old[pos..pos + n]);
+                    pos += n;
+                } else {
+                    ins.extend(&bank[bank_pos..bank_pos + n]);
+                    bank_pos += n;
+                }
+            }
+        }
+    }
+    flush_changes(&mut ops, &mut del, &mut ins);
+    Changeset {
+        old_len: cs.old_len,
+        net_delta: cs.net_delta,
+        ops,
+        char_bank: cs.char_bank.clone(),
+    }
+}
+
 /// Build a Changeset that inserts `text` at char offset `pos` in the document
 /// `old_text`. The leading keep and the insert are both split at line
 /// boundaries as needed (see [`push_run`]).

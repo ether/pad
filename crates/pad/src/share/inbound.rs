@@ -15,12 +15,17 @@ pub fn apply_remote(
     for local in queue.pending() {
         rebased = ot::follow(local, &rebased).map_err(|e| anyhow::anyhow!("{e}"))?;
     }
+    apply_rebased(buffer, &rebased)
+}
 
+/// Apply a remote changeset that is already based on the local buffer's
+/// text, remapping the cursor the same way as [`apply_remote`].
+pub fn apply_rebased(buffer: &mut Buffer, rebased: &Changeset) -> anyhow::Result<()> {
     let old_offset = buffer.cursor_offset();
-    let new_offset = remap_offset(old_offset, &rebased);
+    let new_offset = remap_offset(old_offset, rebased);
 
     let before = buffer.text();
-    let after = ot::apply(&rebased, &before).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let after = ot::apply(rebased, &before).map_err(|e| anyhow::anyhow!("{e}"))?;
 
     buffer.replace_all_text(&after);
     let new_pos = offset_to_cursor_pos(buffer, new_offset);

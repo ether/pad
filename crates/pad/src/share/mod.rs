@@ -8,7 +8,6 @@ pub mod qr;
 pub mod scanner;
 pub mod url_parse;
 
-use etherpad_client::changeset::Changeset;
 use outbound::OutboundQueue;
 use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
@@ -18,9 +17,8 @@ pub struct ShareState {
     pub remote_base: String,
     pub author_id: String,
     pub outbound: OutboundQueue,
-    pub inbound_rx: mpsc::UnboundedReceiver<Changeset>,
+    pub events_rx: mpsc::UnboundedReceiver<network::NetEvent>,
     pub presence_rx: mpsc::UnboundedReceiver<network::PresenceEvent>,
-    pub ack_rx: mpsc::UnboundedReceiver<()>,
     pub net_task: JoinHandle<()>,
     pub authors: std::collections::HashSet<String>,
     /// Set to true once we've surfaced the "network task died" FlashMessage
