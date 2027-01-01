@@ -393,14 +393,21 @@ fn spawn(session: PadSession) -> NetworkHandles {
                 }
                 _ = tokio::time::sleep_until(deadline), if ready_to_send => {
                     if let Some(next) = queue.pop_front() {
-                        let next = match crate::share::bridge::canonicalize(&next, &server_text) {
-                            Ok(next) => next,
+                        // Etherpad counts UTF-16 units; `next` stays in
+                        // chars for rebasing against `server_text`.
+                        let canonical = crate::share::bridge::canonicalize(&next, &server_text)
+                            .and_then(|next| {
+                                let wire = etherpad_client::changeset::units::chars_to_utf16(&next, &server_text)?;
+                                Ok((next, wire))
+                            });
+                        let (next, wire) = match canonical {
+                            Ok(pair) => pair,
                             Err(e) => {
                                 stop_reason = Some(format!("local edit does not fit the pad: {e}"));
                                 break;
                             }
                         };
-                        if let Err(e) = session.send_changeset(&next).await {
+                        if let Err(e) = session.send_changeset(&wire).await {
                             stop_reason = Some(format!("send failed: {e}"));
                             break;
                         }
@@ -419,15 +426,20 @@ fn spawn(session: PadSession) -> NetworkHandles {
                         Ok(etherpad_client::session::InboundEvent::Changeset(remote)) => {
                             // `remote` is based on the server text before our
                             // in-flight changeset; rebase it (and them) in
-                            // send order.
-                            match ot::apply(&remote, &server_text) {
-                                Ok(text) => server_text = text,
+                            // send order. It counts UTF-16 units; convert to
+                            // chars first.
+                            let converted = etherpad_client::changeset::units::utf16_to_chars(&remote, &server_text)
+                                .and_then(|r| Ok((ot::apply(&r, &server_text)?, r)));
+                            let mut x = match converted {
+                                Ok((text, r)) => {
+                                    server_text = text;
+                                    r
+                                }
                                 Err(e) => {
                                     stop_reason = Some(format!("remote change does not fit the pad: {e}"));
                                     break;
                                 }
-                            }
-                            let mut x = remote;
+                            };
                             for f in in_flight.iter_mut().chain(queue.iter_mut()) {
                                 match xform(&x, f) {
                                     Ok((x2, f2)) => {
@@ -890,5 +902,25 @@ mod rebase_tests {
             reason.contains("remote change does not fit"),
             "unexpected reason: {reason}"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn emoji_from_a_browser_is_counted_in_utf16_both_ways() {
+        let mut h = start().await;
+        // A browser inserts an emoji at the end of "hello": Etherpad counts
+        // it as two UTF-16 units.
+        h.server_sends(new_changes(1, "Z:a>2|1=4=5+2$\u{1F600}"));
+        h.app_handles_event().await;
+        assert_eq!(h.buffer, "one\nhello\u{1F600}\n");
+
+        // Type "!" after the emoji. On the wire the keep covers the emoji as
+        // two units and the old length is 12.
+        h.type_at(10, "!");
+        let sent = h.user_changes().await;
+        assert_eq!(sent.len(), 1);
+        let (base_rev, _, wire) = &sent[0];
+        assert_eq!(*base_rev, 1);
+        assert_eq!(wire, "Z:c>1|1=4=7*0+1$!");
+        assert_eq!(h.buffer, "one\nhello\u{1F600}!\n");
     }
 }

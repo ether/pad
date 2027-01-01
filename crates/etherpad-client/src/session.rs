@@ -201,6 +201,7 @@ impl PadSession {
                     "NEW_CHANGES" => {
                         if let Some(cs_wire) = inner["changeset"].as_str() {
                             let cs = parse_changeset(cs_wire)?;
+                            cs.validate_utf16()?;
                             if let Some(rev) = inner["newRev"].as_u64() {
                                 self.rev = rev as u32;
                             }
@@ -271,7 +272,10 @@ impl PadSession {
             match inner["type"].as_str().unwrap_or("") {
                 "NEW_CHANGES" => {
                     if let Some(wire) = inner["changeset"].as_str() {
+                        // Etherpad counts in UTF-16 units; callers convert
+                        // with `changeset::units` against their text.
                         let cs = parse_changeset(wire)?;
+                        cs.validate_utf16()?;
                         if let Some(rev) = inner["newRev"].as_u64() {
                             self.rev = rev as u32;
                         }
