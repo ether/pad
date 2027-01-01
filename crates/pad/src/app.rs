@@ -493,12 +493,22 @@ impl App {
         };
         match action {
             KeyAction::InsertChar('y') | KeyAction::InsertChar('Y') => {
-                let mut cfg = crate::config::Config::load_from(&self.config_dir)?;
-                if !cfg.consented_remotes.contains(&remote) {
-                    cfg.consented_remotes.push(remote.clone());
+                // Share even if the yes cannot be saved; the prompt then
+                // comes back next time.
+                let saved =
+                    crate::config::Config::load_from(&self.config_dir).and_then(|mut cfg| {
+                        if !cfg.consented_remotes.contains(&remote) {
+                            cfg.consented_remotes.push(remote.clone());
+                        }
+                        cfg.save_to(&self.config_dir)
+                    });
+                self.start_share(&remote).await?;
+                if let Err(e) = saved {
+                    self.state = AppState::FlashMessage(format!(
+                        "Sharing; could not save the consent to the config: {e}"
+                    ));
                 }
-                cfg.save_to(&self.config_dir)?;
-                self.start_share(&remote).await
+                Ok(())
             }
             _ => {
                 self.state = AppState::FlashMessage("Not shared.".into());
@@ -607,6 +617,11 @@ impl App {
             .as_ref()
             .is_some_and(|c| c.task.is_finished())
         {
+            return Ok(());
+        }
+        // Wait until the user is back at the editor, so the result does
+        // not replace a prompt they are answering.
+        if !matches!(self.state, AppState::Editing | AppState::FlashMessage(_)) {
             return Ok(());
         }
         let Some(c) = self.connecting.take() else {
@@ -1242,5 +1257,50 @@ mod share_failure_tests {
         app.handle(KeyAction::InsertChar('\n')).await.unwrap();
         app.handle(KeyAction::InsertChar('y')).await.unwrap();
         assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
+    }
+
+    #[tokio::test]
+    async fn finished_connect_waits_for_an_open_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let task = tokio::spawn(async {
+            Err(crate::share::network::ConnectError {
+                message: "refused".into(),
+            })
+        });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        app.connecting = Some(Connecting {
+            remote_base: "http://127.0.0.1:1".into(),
+            pad_id: "p".into(),
+            task,
+        });
+        app.state = AppState::SaveAsPrompt("half typed".into());
+        app.poll_connecting().await.unwrap();
+        assert!(matches!(&app.state, AppState::SaveAsPrompt(s) if s == "half typed"));
+        assert!(app.connecting.is_some());
+
+        app.state = AppState::Editing;
+        app.poll_connecting().await.unwrap();
+        assert!(matches!(&app.state, AppState::FlashMessage(m) if m.contains("refused")));
+        assert!(app.connecting.is_none());
+    }
+
+    #[tokio::test]
+    async fn consent_that_cannot_be_saved_still_shares() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.config_dir = dir.path().join("config");
+        config_with_remote(&app.config_dir, "http://127.0.0.1:1", false);
+        app.handle(KeyAction::Share).await.unwrap();
+        // Make the config file unwritable by turning it into a directory.
+        let cfg_file = app.config_dir.join("config.json");
+        std::fs::remove_file(&cfg_file).unwrap();
+        std::fs::create_dir(&cfg_file).unwrap();
+        app.handle(KeyAction::InsertChar('y'))
+            .await
+            .expect("a config error must not end the editor");
+        assert!(app.connecting.is_some());
     }
 }

@@ -16,19 +16,27 @@ pub fn excerpt(s: &str) -> String {
     out
 }
 
-/// Open `path` for appending debug lines. Refuses a symlink, and creates
-/// the file readable by the user only.
+/// Open `path` for appending debug lines. Refuses a symlink (on Unix with
+/// `O_NOFOLLOW`, so the check and the open are one step), and makes the
+/// file readable by the user only, also when it already existed.
 pub fn open_diag_log(path: impl AsRef<Path>) -> Option<File> {
     let path = path.as_ref();
-    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return None;
-    }
     let mut opts = std::fs::OpenOptions::new();
     opts.create(true).append(true);
     #[cfg(unix)]
     {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        let f = opts.open(path).ok()?;
+        f.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .ok()?;
+        Some(f)
     }
-    opts.open(path).ok()
+    #[cfg(not(unix))]
+    {
+        if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+            return None;
+        }
+        opts.open(path).ok()
+    }
 }

@@ -43,7 +43,7 @@ pub fn list_recoverable(state_root: &Path) -> anyhow::Result<Vec<Recoverable>> {
 }
 
 pub fn replay_into_buffer(sc: &SidecarHandle) -> anyhow::Result<Buffer> {
-    let mut buf = if let Some(p) = sc.file_path() {
+    let mut buf = if let Some(p) = sc.resolved_file_path() {
         Buffer::load_from_file(p)?
     } else {
         Buffer::empty()
@@ -164,10 +164,16 @@ pub fn run_restore(state_root: &Path) -> anyhow::Result<()> {
     }
     let chosen = pick(&snaps, input)?;
     let contents = snapshot_for_terminal(&chosen.path)?;
-    println!("Snapshot content (paste into a fresh pad with `pad` to recover):");
+    // The printed copy has control chars removed; the file copy is exact.
+    let copy = copy_snapshot(&chosen.path, &std::env::current_dir()?)?;
+    println!("Snapshot content (control characters hidden):");
     println!("----------");
     println!("{contents}");
     println!("----------");
+    println!(
+        "Exact copy written to {}; open it with `pad <path>`.",
+        crate::tui::sanitize::for_message(&copy.display().to_string())
+    );
     Ok(())
 }
 
@@ -176,6 +182,32 @@ pub fn run_restore(state_root: &Path) -> anyhow::Result<()> {
 pub fn snapshot_for_terminal(path: &Path) -> anyhow::Result<String> {
     let contents = fs::read_to_string(path)?;
     Ok(crate::tui::sanitize::for_terminal(&contents).into_owned())
+}
+
+/// Copy a snapshot byte for byte to `pad-restored-<n>.txt` in `dir`, as a
+/// new file readable by the user only. Returns the path written.
+pub fn copy_snapshot(snapshot: &Path, dir: &Path) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    let data = fs::read(snapshot)?;
+    for n in 1..1000 {
+        let path = dir.join(format!("pad-restored-{n}.txt"));
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                f.write_all(&data)?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("no free pad-restored-<n>.txt name in {}", dir.display())
 }
 
 pub fn run(state_root: &Path) -> anyhow::Result<()> {
@@ -234,7 +266,7 @@ fn pick<'a, T>(items: &'a [T], input: &str) -> anyhow::Result<&'a T> {
 pub fn write_recovered(sc: &SidecarHandle, untitled_dir: &Path) -> anyhow::Result<PathBuf> {
     use std::io::Write;
     let buf = replay_into_buffer(sc)?;
-    let base = match sc.file_path() {
+    let base = match sc.resolved_file_path() {
         Some(p) => {
             let mut name = p.file_name().unwrap_or_default().to_os_string();
             name.push(".recovered");
@@ -253,14 +285,26 @@ pub fn write_recovered(sc: &SidecarHandle, untitled_dir: &Path) -> anyhow::Resul
             name.push(format!("-{n}"));
             base.with_file_name(name)
         };
-        match fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
+        let mut opts = fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
             Ok(mut f) => {
-                f.write_all(buf.text().as_bytes())?;
+                // Keep the original's line endings, and its permissions
+                // (private until then).
+                f.write_all(buf.serialize_for_save().as_bytes())?;
                 f.sync_all()?;
+                if let Some(perms) = sc
+                    .resolved_file_path()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map(|m| m.permissions())
+                {
+                    fs::set_permissions(&path, perms)?;
+                }
                 return Ok(path);
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,

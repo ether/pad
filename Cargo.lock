@@ -688,6 +688,7 @@ dependencies = [
  "criterion",
  "futures-util",
  "http",
+ "libc",
  "proptest",
  "reqwest",
  "serde",

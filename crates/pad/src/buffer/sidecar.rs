@@ -98,6 +98,16 @@ impl SidecarHandle {
         self.meta.file_path.as_deref()
     }
 
+    /// The file's absolute path when it was recorded, else
+    /// [`Self::file_path`]. Use this to find the file from another working
+    /// directory.
+    pub fn resolved_file_path(&self) -> Option<&Path> {
+        self.meta
+            .canonical_path
+            .as_deref()
+            .or(self.meta.file_path.as_deref())
+    }
+
     pub fn set_file_path(&mut self, p: PathBuf) -> anyhow::Result<()> {
         self.meta.canonical_path = Some(canonical(&p));
         self.meta.file_path = Some(p);
