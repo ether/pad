@@ -87,11 +87,10 @@ fn recovered_file_uses_the_absolute_path_and_line_endings() {
     })
     .unwrap();
     let out = write_recovered(&sc, state.path()).unwrap();
+    assert_eq!(out.file_name().unwrap(), "crlf.txt.recovered");
     assert_eq!(
-        out,
-        std::fs::canonicalize(work.path())
-            .unwrap()
-            .join("crlf.txt.recovered")
+        std::fs::canonicalize(out.parent().unwrap()).unwrap(),
+        std::fs::canonicalize(work.path()).unwrap()
     );
     assert_eq!(std::fs::read_to_string(&out).unwrap(), "a!\r\nb\r\n");
 }

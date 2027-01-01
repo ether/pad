@@ -157,8 +157,13 @@ impl SidecarHandle {
     }
 }
 
-/// `p` made absolute, with symlinks resolved where the file exists.
+/// `p` made absolute, with symlinks resolved where the file exists. On
+/// Windows, where `canonicalize` returns `\\?\` paths, the path is only made
+/// absolute (which also resolves `..`).
 fn canonical(p: &Path) -> PathBuf {
+    if cfg!(windows) {
+        return std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+    }
     if let Ok(c) = fs::canonicalize(p) {
         return c;
     }
