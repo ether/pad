@@ -442,6 +442,8 @@ impl Buffer {
     /// text goes to a temp file in the same directory, is synced, and then
     /// renamed over the target. A symlink is followed (the target is
     /// replaced, not the link), and an existing file keeps its permissions.
+    /// Where a temp file or the rename is not possible the file is written
+    /// in place instead.
     pub fn save_to_file(&mut self, path: &Path) -> anyhow::Result<()> {
         let text = self.serialize_for_save();
         write_atomic(path, text.as_bytes()).map_err(|e| anyhow::anyhow!("write failed: {e}"))?;
@@ -624,10 +626,31 @@ impl Buffer {
     }
 }
 
+/// Save `data` to `path`, atomically where the file system allows it. When
+/// the temp-file-and-rename route is not available (a directory the user
+/// cannot write to, a dangling symlink, a single bind-mounted file), fall
+/// back to writing the file in place, as `pad` did before.
 fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    match try_write_atomic(path, data) {
+        Ok(()) => Ok(()),
+        Err(AtomicError::Unavailable) => std::fs::write(path, data),
+        Err(AtomicError::Write(e)) => Err(e),
+    }
+}
+
+enum AtomicError {
+    /// The temp file or the rename could not be done. The target is
+    /// untouched, so an in-place write is still worth trying.
+    Unavailable,
+    /// Writing the data itself failed (for example a full disk). An
+    /// in-place write would truncate the file and most likely fail too.
+    Write(std::io::Error),
+}
+
+fn try_write_atomic(path: &Path, data: &[u8]) -> Result<(), AtomicError> {
     use std::io::Write;
     let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        std::fs::canonicalize(path)?
+        std::fs::canonicalize(path).map_err(|_| AtomicError::Unavailable)?
     } else {
         path.to_path_buf()
     };
@@ -640,30 +663,94 @@ fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| "file".into());
     let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let (mut f, tmp) =
+        open_temp(&dir, &name, perms.as_ref()).map_err(|_| AtomicError::Unavailable)?;
+    let res = (|| {
+        f.write_all(data)?;
+        f.sync_all()?;
+        // On Unix the mode was set on the fd before any data went in. On
+        // other platforms this is only the read-only flag; set it last so
+        // the write above is not refused.
+        #[cfg(not(unix))]
+        if let Some(p) = &perms {
+            f.set_permissions(p.clone())?;
+        }
+        Ok(())
+    })()
+    .map_err(AtomicError::Write);
+    drop(f);
+    let res =
+        res.and_then(|()| std::fs::rename(&tmp, &target).map_err(|_| AtomicError::Unavailable));
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Create a fresh, empty temp file next to the target. On Unix it is
+/// created 0600, and when the target exists its mode is copied onto the
+/// open fd before anything is written, so the contents of a private file
+/// are never readable by others, even for a moment.
+fn open_temp(
+    dir: &Path,
+    name: &str,
+    perms: Option<&std::fs::Permissions>,
+) -> std::io::Result<(std::fs::File, std::path::PathBuf)> {
     for n in 0..100u32 {
         let tmp = dir.join(format!(".{name}.pad-save-{}-{n}", std::process::id()));
-        let mut f = match std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp)
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::OpenOptionsExt;
+            if perms.is_some() {
+                opts.mode(0o600);
+            }
+        }
+        let f = match opts.open(&tmp) {
             Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => return Err(e),
         };
-        let res = (|| {
-            f.write_all(data)?;
-            f.sync_all()?;
-            if let Some(p) = &perms {
-                std::fs::set_permissions(&tmp, p.clone())?;
-            }
+        #[cfg(unix)]
+        if let Some(p) = perms
+            && let Err(e) = f.set_permissions(p.clone())
+        {
             drop(f);
-            std::fs::rename(&tmp, &target)
-        })();
-        if res.is_err() {
             let _ = std::fs::remove_file(&tmp);
+            return Err(e);
         }
-        return res;
+        #[cfg(not(unix))]
+        let _ = perms;
+        return Ok((f, tmp));
     }
     Err(std::io::Error::other("no free temp file name"))
+}
+
+#[cfg(all(test, unix))]
+mod save_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn mode(p: &Path) -> u32 {
+        std::fs::metadata(p).unwrap().permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn temp_file_for_a_private_target_is_private_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let perms = std::fs::Permissions::from_mode(0o600);
+        let (f, tmp) = open_temp(dir.path(), "secret.txt", Some(&perms)).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 0);
+        assert_eq!(mode(&tmp), 0o600);
+    }
+
+    #[test]
+    fn temp_file_takes_the_target_mode_before_any_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let perms = std::fs::Permissions::from_mode(0o640);
+        let (f, tmp) = open_temp(dir.path(), "shared.txt", Some(&perms)).unwrap();
+        assert_eq!(f.metadata().unwrap().len(), 0);
+        assert_eq!(mode(&tmp), 0o640);
+    }
 }

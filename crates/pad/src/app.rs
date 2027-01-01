@@ -339,8 +339,9 @@ impl App {
             KeyAction::PageDown => self.buffer.page_down(20),
             KeyAction::WriteOut => {
                 if let Some(p) = self.file_path.clone() {
-                    self.buffer.save_to_file(&p)?;
-                    self.pending_log.truncate()?;
+                    if self.save_or_flash(&p) {
+                        self.pending_log.truncate()?;
+                    }
                 } else {
                     self.state = AppState::SaveAsPrompt(String::new());
                 }
@@ -774,8 +775,23 @@ impl App {
         Ok(())
     }
 
+    /// Save the buffer to `path`. A failure is shown as a message and the
+    /// editor carries on with the buffer intact; it never ends `pad`.
+    /// Returns whether the save worked.
+    fn save_or_flash(&mut self, path: &std::path::Path) -> bool {
+        match self.buffer.save_to_file(path) {
+            Ok(()) => true,
+            Err(e) => {
+                self.state = AppState::FlashMessage(format!("Could not save: {e:#}"));
+                false
+            }
+        }
+    }
+
     fn save_as(&mut self, path: PathBuf) -> anyhow::Result<()> {
-        self.buffer.save_to_file(&path)?;
+        if !self.save_or_flash(&path) {
+            return Ok(());
+        }
         self.pending_log.truncate()?;
         self.sidecar.set_file_path(path.clone())?;
         self.file_path = Some(path.clone());
@@ -802,9 +818,10 @@ impl App {
         match action {
             KeyAction::InsertChar('y') | KeyAction::InsertChar('Y') => {
                 if let Some(p) = self.file_path.clone() {
-                    self.buffer.save_to_file(&p)?;
-                    self.pending_log.truncate()?;
-                    self.quit_requested = true;
+                    if self.save_or_flash(&p) {
+                        self.pending_log.truncate()?;
+                        self.quit_requested = true;
+                    }
                 } else {
                     self.state = AppState::SaveAsPrompt(String::new());
                 }
@@ -1302,5 +1319,65 @@ mod share_failure_tests {
             .await
             .expect("a config error must not end the editor");
         assert!(app.connecting.is_some());
+    }
+
+    fn unsavable_path() -> (tempfile::TempDir, PathBuf) {
+        let work = tempfile::tempdir().unwrap();
+        let p = work.path().join("gone").join("notes.txt");
+        (work, p)
+    }
+
+    #[tokio::test]
+    async fn failed_save_keeps_the_editor_and_the_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_work, path) = unsavable_path();
+        let mut app = app(dir.path());
+        app.file_path = Some(path);
+        app.buffer.insert_str("do not lose me");
+
+        app.handle(KeyAction::WriteOut)
+            .await
+            .expect("a failed save must not end the editor");
+        assert!(
+            matches!(&app.state, AppState::FlashMessage(m) if m.starts_with("Could not save")),
+            "{:?}",
+            std::mem::discriminant(&app.state)
+        );
+        assert_eq!(app.buffer.text(), "do not lose me");
+        assert!(app.buffer.is_dirty());
+        assert!(!app.quit_requested);
+    }
+
+    #[tokio::test]
+    async fn failed_save_on_exit_does_not_quit() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_work, path) = unsavable_path();
+        let mut app = app(dir.path());
+        app.file_path = Some(path);
+        app.buffer.insert_str("do not lose me");
+        app.state = AppState::DirtyExitPrompt;
+
+        app.handle(KeyAction::InsertChar('y'))
+            .await
+            .expect("a failed save must not end the editor");
+        assert!(!app.quit_requested);
+        assert!(matches!(&app.state, AppState::FlashMessage(m) if m.starts_with("Could not save")));
+        assert_eq!(app.buffer.text(), "do not lose me");
+    }
+
+    #[tokio::test]
+    async fn failed_save_as_keeps_the_old_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_work, path) = unsavable_path();
+        let mut app = app(dir.path());
+        app.buffer.insert_str("do not lose me");
+        app.state = AppState::SaveAsPrompt(path.display().to_string());
+
+        app.handle(KeyAction::InsertChar('\n'))
+            .await
+            .expect("a failed save must not end the editor");
+        assert!(matches!(&app.state, AppState::FlashMessage(m) if m.starts_with("Could not save")));
+        assert!(app.file_path.is_none());
+        assert_eq!(app.buffer.text(), "do not lose me");
     }
 }
