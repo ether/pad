@@ -163,60 +163,25 @@ impl App {
     }
 
     fn drain_share_channels(&mut self) -> anyhow::Result<()> {
-        // Take share out, drain, put back — avoids overlapping borrows of self.
-        let Some(mut share) = self.share.take() else {
+        let Some(share) = self.share.as_mut() else {
             return Ok(());
         };
-        // Detect a network-task death (server-side disconnect, socket close,
-        // serializer panic, etc.) before draining channels. Without this,
-        // the task can die in the background and the editor keeps appearing
-        // to work locally — typing fills the rope, every outbound send sees
-        // the channel as closed but the user has no idea their edits aren't
-        // reaching the server. Surface a flash so the failure mode is at
-        // least visible.
-        if share.net_task.is_finished() && !share.disconnected_notified {
-            share.disconnected_notified = true;
-            self.state = AppState::FlashMessage(
-                "Disconnected from pad — server closed the session. \
-                 Edits stay local until you reconnect."
-                    .into(),
-            );
+        if share.outbound.pending_len() > 50 && !share.events_rx.is_empty() {
+            let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
         }
-        // Drain ACK signals FIRST — these pop oldest entries off the local
-        // OutboundQueue so the subsequent apply_remote OT-rebase only walks
-        // changesets that the server hasn't accepted yet. Without this drain,
-        // an inbound NEW_CHANGES rebases against stale acked-but-not-popped
-        // entries and `ot::follow` panics with a length mismatch.
-        while share.ack_rx.try_recv().is_ok() {
-            share.outbound.ack_one();
-        }
-        while let Ok(cs) = share.inbound_rx.try_recv() {
-            if share.outbound.pending_len() > 50 {
-                let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
+        // When the local text and the pad can no longer be kept in step,
+        // or the connection is gone, stop sharing instead of sending edits
+        // that would land in the wrong place. The buffer keeps everything
+        // typed so far.
+        if let Some(reason) = share.drain(&mut self.buffer) {
+            if let Some(share) = self.share.take() {
+                share.unshare();
             }
-            // Be defensive: a length-mismatch from `follow` means our local
-            // view drifted from the server's. Snapshot pre-merge, log, and
-            // skip the bad remote rather than crash the editor.
-            if let Err(e) =
-                crate::share::inbound::apply_remote(&mut self.buffer, &cs, &share.outbound)
-            {
-                let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
-                self.state = AppState::FlashMessage(format!(
-                    "Remote change skipped (OT mismatch): {e}. pre-merge snapshot saved.",
-                ));
-            }
+            let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
+            self.state = AppState::FlashMessage(format!(
+                "Sharing stopped: {reason}. Edits stay local; save to keep them."
+            ));
         }
-        while let Ok(p) = share.presence_rx.try_recv() {
-            match p {
-                crate::share::network::PresenceEvent::Join { author_id, .. } => {
-                    share.authors.insert(author_id);
-                }
-                crate::share::network::PresenceEvent::Leave { author_id } => {
-                    share.authors.remove(&author_id);
-                }
-            }
-        }
-        self.share = Some(share);
         Ok(())
     }
 
@@ -593,12 +558,10 @@ impl App {
             remote_base: remote_base.into(),
             author_id: handles.author_id,
             outbound,
-            inbound_rx: handles.inbound_rx,
+            events_rx: handles.events_rx,
             presence_rx: handles.presence_rx,
-            ack_rx: handles.ack_rx,
             net_task: handles.task,
             authors,
-            disconnected_notified: false,
         });
         // When joining a URL the user already has the URL — don't slam a
         // full-screen QR at them. M-Q (Alt-Q) reshows it on demand.
