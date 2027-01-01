@@ -29,15 +29,20 @@ use etherpad_client::session::{PadSession, SessionConfig};
 use etherpad_client::socket::TungsteniteSocket;
 use std::time::Duration;
 
+/// A non-empty environment variable; an empty value counts as unset.
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 fn smoke_base() -> String {
-    std::env::var("ETHERPAD_SMOKE_URL")
-        .or_else(|_| std::env::var("PAD_ETHERPAD_BASE"))
-        .unwrap_or_else(|_| "http://localhost:9003".to_string())
+    env_nonempty("ETHERPAD_SMOKE_URL")
+        .or_else(|| env_nonempty("PAD_ETHERPAD_BASE"))
+        .unwrap_or_else(|| "http://localhost:9003".to_string())
 }
 
 /// Skip, or fail when `ETHERPAD_SMOKE_URL` says an Etherpad is expected.
 fn skip_or_fail(msg: &str) {
-    if std::env::var("ETHERPAD_SMOKE_URL").is_ok() {
+    if env_nonempty("ETHERPAD_SMOKE_URL").is_some() {
         panic!("{msg} (ETHERPAD_SMOKE_URL is set, so this is a failure)");
     }
     eprintln!("{msg}, skipping");
