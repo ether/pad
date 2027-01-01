@@ -10,7 +10,8 @@ name: release-deb
 #
 # Actions are pinned by commit, cargo-deb by version, and the build uses
 # Cargo.lock with no shared cache, so the package is built only from the
-# tagged source and known tools.
+# tagged source and known tools. --clobber keeps the job re-runnable; the
+# .sha256 is replaced together with the .deb.
 
 on:
   release:
@@ -47,4 +48,5 @@ jobs:
           gh release upload "$TAG" \
             target/debian/pad-amd64.deb \
             target/debian/pad-amd64.deb.sha256 \
-            --repo "$GITHUB_REPOSITORY"
+            --repo "$GITHUB_REPOSITORY" \
+            --clobber

@@ -9,7 +9,7 @@
 # doesn't support it.
 #
 # Picks the fastest path that works on the system:
-#   1. If `cargo` is on PATH, install the latest release tag via
+#   1. If `cargo` is on PATH, install the latest published release via
 #      `cargo install --locked --git https://github.com/ether/pad --tag <tag> pad`
 #      (or `main` when no tag can be found).
 #   2. Else, ask the user to install Rust (we don't want to silently
@@ -26,16 +26,21 @@ err()  { printf '\033[31m%s\033[0m\n' "$*" >&2; }
 
 REPO="https://github.com/ether/pad"
 
-# Highest vX.Y.Z tag in the repo, or nothing if git is missing or there
-# are no tags.
+# Tag of the latest published GitHub Release, or nothing if it cannot be
+# found. A tag alone is not enough: it exists before its release has
+# finished building.
 latest_tag() {
-  command -v git >/dev/null 2>&1 || return 0
-  git ls-remote --tags --refs "$REPO" 'v*' 2>/dev/null \
-    | sed -n 's|.*refs/tags/\(v[0-9][0-9]*\.[0-9][0-9]*\.[0-9][0-9]*\)$|\1|p' \
-    | sed 's/^v//' \
-    | sort -t. -k1,1n -k2,2n -k3,3n \
-    | tail -n 1 \
-    | sed 's/^/v/'
+  api="https://api.github.com/repos/ether/pad/releases/latest"
+  if command -v curl >/dev/null 2>&1; then
+    json="$(curl -fsSL "$api" 2>/dev/null)" || return 0
+  elif command -v wget >/dev/null 2>&1; then
+    json="$(wget -qO- "$api" 2>/dev/null)" || return 0
+  else
+    return 0
+  fi
+  printf '%s\n' "$json" \
+    | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\(v[0-9][0-9.]*\)".*/\1/p' \
+    | head -n 1
 }
 
 main() {

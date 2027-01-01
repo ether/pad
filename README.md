@@ -72,7 +72,7 @@ The [releases page](https://github.com/ether/pad/releases/latest) hosts `.tar.xz
 curl -fsSL https://raw.githubusercontent.com/ether/pad/main/install.sh | sh
 ```
 
-That installs the latest release tag with `cargo install --locked --git https://github.com/ether/pad --tag <tag> pad` (or the main branch if it cannot find a tag) and tells you where the binary landed. The same command works if you'd rather skip the script:
+That installs the latest published release with `cargo install --locked --git https://github.com/ether/pad --tag <tag> pad` (or the main branch if it cannot find a tag) and tells you where the binary landed. The same command works if you'd rather skip the script:
 
 ```
 cargo install --locked --git https://github.com/ether/pad --tag v0.1.1 pad
