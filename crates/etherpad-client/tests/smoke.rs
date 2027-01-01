@@ -13,6 +13,11 @@
 //! This keeps the test safe to run against environments with no Etherpad — or
 //! with something else answering on the port.
 //!
+//! The exception is an explicit `ETHERPAD_SMOKE_URL`: that is how core's
+//! downstream-smoke job says "an Etherpad is running here", so a setup failure
+//! then fails the test instead of skipping. Otherwise a broken setup step
+//! passes silently (a too-long pad id did exactly that from core 3.3.3 on).
+//!
 //! Env contract:
 //!   ETHERPAD_SMOKE_URL    base URL (fallback PAD_ETHERPAD_BASE, then
 //!                         http://localhost:9003)
@@ -24,10 +29,23 @@ use etherpad_client::session::{PadSession, SessionConfig};
 use etherpad_client::socket::TungsteniteSocket;
 use std::time::Duration;
 
+/// A non-empty environment variable; an empty value counts as unset.
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+}
+
 fn smoke_base() -> String {
-    std::env::var("ETHERPAD_SMOKE_URL")
-        .or_else(|_| std::env::var("PAD_ETHERPAD_BASE"))
-        .unwrap_or_else(|_| "http://localhost:9003".to_string())
+    env_nonempty("ETHERPAD_SMOKE_URL")
+        .or_else(|| env_nonempty("PAD_ETHERPAD_BASE"))
+        .unwrap_or_else(|| "http://localhost:9003".to_string())
+}
+
+/// Skip, or fail when `ETHERPAD_SMOKE_URL` says an Etherpad is expected.
+fn skip_or_fail(msg: &str) {
+    if env_nonempty("ETHERPAD_SMOKE_URL").is_some() {
+        panic!("{msg} (ETHERPAD_SMOKE_URL is set, so this is a failure)");
+    }
+    eprintln!("{msg}, skipping");
 }
 
 async fn reachable(base: &str) -> bool {
@@ -103,11 +121,12 @@ async fn get_text_via_api(base: &str, pad_id: &str) -> Result<Option<String>, St
 async fn smoke_wire_roundtrip() {
     let base = smoke_base();
     if !reachable(&base).await {
-        eprintln!("Etherpad not reachable at {base}, skipping smoke test");
+        skip_or_fail(&format!("Etherpad not reachable at {base}"));
         return;
     }
-    // UUID rather than epoch seconds so concurrent runs never collide.
-    let pad_id = format!("pad-rust-smoke-{}", uuid::Uuid::now_v7());
+    // UUID rather than epoch seconds so concurrent runs never collide. Keep the
+    // id within Etherpad's 50-char limit: `/p/<id>` answers 404 for longer ids.
+    let pad_id = format!("rust-smoke-{}", uuid::Uuid::now_v7());
     eprintln!("target: {base}/p/{pad_id}");
 
     // The HTTP probe above only proves *something* answers at `base`. The
@@ -117,13 +136,15 @@ async fn smoke_wire_roundtrip() {
     let cookie = match TungsteniteSocket::fetch_pad_cookie(&base, &pad_id).await {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("fetch_pad_cookie failed ({e}); not a usable Etherpad, skipping");
+            skip_or_fail(&format!(
+                "fetch_pad_cookie failed ({e}); not a usable Etherpad"
+            ));
             return;
         }
     };
     let mut socket = TungsteniteSocket::new(&base, Some(cookie));
     if let Err(e) = socket.connect().await {
-        eprintln!("ws connect failed ({e}); not a usable Etherpad, skipping");
+        skip_or_fail(&format!("ws connect failed ({e}); not a usable Etherpad"));
         return;
     }
     let mut session = PadSession::new(
@@ -135,7 +156,7 @@ async fn smoke_wire_roundtrip() {
         },
     );
     if let Err(e) = session.handshake().await {
-        eprintln!("handshake failed ({e}); not a usable Etherpad, skipping");
+        skip_or_fail(&format!("handshake failed ({e}); not a usable Etherpad"));
         return;
     }
 
