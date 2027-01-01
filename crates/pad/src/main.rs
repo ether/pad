@@ -6,7 +6,20 @@ use pad::panic_hook::{file_sink, install_panic_hook};
 use pad::tui::Tui;
 
 #[tokio::main(flavor = "multi_thread", worker_threads = 2)]
-async fn main() -> anyhow::Result<()> {
+async fn main() {
+    if let Err(e) = run().await {
+        // Errors can carry text from a server (a disconnect reason, a
+        // frame it sent); strip control chars so it cannot drive the
+        // terminal.
+        eprintln!(
+            "pad: {}",
+            pad::tui::sanitize::for_message(&format!("{e:#}"))
+        );
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> anyhow::Result<()> {
     let args = Args::parse();
     install_panic_hook(file_sink(paths::state_root()));
     match args.mode() {
@@ -21,8 +34,17 @@ async fn main() -> anyhow::Result<()> {
         Mode::Setup => run_setup().await,
         Mode::JoinUrl(url) => {
             let parsed = pad::share::url_parse::parse_pad_url(&url)?;
+            // Connect before taking over the screen, so Ctrl-C still works
+            // and a failure prints on the normal screen.
+            eprintln!(
+                "Connecting to {}...",
+                pad::tui::sanitize::for_message(&parsed.remote_base)
+            );
+            let handles = pad::share::network::connect(&parsed.remote_base, &parsed.pad_id)
+                .await
+                .map_err(|e| anyhow::anyhow!("connect: {}", e.message))?;
             let mut tui = Tui::enter()?;
-            let mut app = App::from_join_url(parsed).await?;
+            let mut app = App::from_join_handles(&parsed, handles).await?;
             app.run(&mut tui).await
         }
         mode => {

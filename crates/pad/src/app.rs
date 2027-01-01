@@ -42,6 +42,16 @@ pub struct PendingShare {
     pub handles: crate::share::network::NetworkHandles,
 }
 
+/// A share whose connection is being set up in the background, so the editor
+/// keeps running (and the user can cancel) while the server answers.
+pub struct Connecting {
+    pub remote_base: String,
+    pub pad_id: String,
+    pub task: tokio::task::JoinHandle<
+        Result<crate::share::network::NetworkHandles, crate::share::network::ConnectError>,
+    >,
+}
+
 pub struct App {
     pub buffer: Buffer,
     pub sidecar: SidecarHandle,
@@ -51,13 +61,19 @@ pub struct App {
     pub state: AppState,
     pub share: Option<ShareState>,
     pub pending_share: Option<PendingShare>,
+    pub connecting: Option<Connecting>,
     pub show_authors: bool,
     quit_requested: bool,
 }
 
 impl App {
     pub fn from_mode(mode: Mode) -> anyhow::Result<Self> {
-        let state_root = paths::state_root();
+        Self::from_mode_in(mode, &paths::state_root())
+    }
+
+    /// [`Self::from_mode`] with the sidecar state kept under `state_root`.
+    pub fn from_mode_in(mode: Mode, state_root: &std::path::Path) -> anyhow::Result<Self> {
+        let state_root = state_root.to_path_buf();
         std::fs::create_dir_all(&state_root)?;
         let (buffer, sidecar, file_path, file_label) = match mode {
             Mode::Untitled => {
@@ -84,6 +100,7 @@ impl App {
             state: AppState::Editing,
             share: None,
             pending_share: None,
+            connecting: None,
             show_authors: false,
             quit_requested: false,
         })
@@ -101,6 +118,7 @@ impl App {
             }
             // Drain inbound + presence from share (non-blocking) before drawing.
             self.drain_share_channels()?;
+            self.poll_connecting().await?;
 
             let prompt: Option<(&str, &str)> = match &self.state {
                 AppState::SaveAsPrompt(input) => Some(("File Name to Write", input.as_str())),
@@ -225,7 +243,7 @@ impl App {
                         actual_pos,
                         &actual_text,
                     );
-                    share.outbound.send(cs)?;
+                    share.outbound.send_edit(cs);
                 }
             }
             KeyAction::InsertText(s) => {
@@ -249,7 +267,7 @@ impl App {
                         actual_pos,
                         &actual_text,
                     );
-                    share.outbound.send(cs)?;
+                    share.outbound.send_edit(cs);
                 }
             }
             KeyAction::Backspace => {
@@ -264,7 +282,7 @@ impl App {
                             offset,
                             deleted,
                         );
-                        share.outbound.send(cs)?;
+                        share.outbound.send_edit(cs);
                     }
                 }
             }
@@ -280,7 +298,7 @@ impl App {
                             offset,
                             deleted,
                         );
-                        share.outbound.send(cs)?;
+                        share.outbound.send_edit(cs);
                     }
                 }
             }
@@ -323,7 +341,7 @@ impl App {
                     let pre_text = pre_text.unwrap();
                     let cs =
                         crate::share::bridge::changeset_for_delete(&pre_text, cut_start, cut_text);
-                    share.outbound.send(cs)?;
+                    share.outbound.send_edit(cs);
                 }
             }
             KeyAction::Uncut => {
@@ -338,7 +356,7 @@ impl App {
                         paste_start,
                         &paste_text,
                     );
-                    share.outbound.send(cs)?;
+                    share.outbound.send_edit(cs);
                 }
             }
             KeyAction::WhereIs => self.state = AppState::SearchPrompt(String::new()),
@@ -383,6 +401,9 @@ impl App {
                     let url = share.share_url();
                     let qr = crate::share::qr::ansi(&url);
                     self.state = AppState::ShareOverlay { url, qr };
+                } else if let Some(c) = self.connecting.take() {
+                    c.task.abort();
+                    self.state = AppState::FlashMessage("Share cancelled.".into());
                 } else {
                     let remote = self.persisted_remote();
                     match remote {
@@ -460,10 +481,18 @@ impl App {
     /// Build an App that joins a remote pad. Buffer is seeded from remote's
     /// initial text. No collision check — joining means the remote IS the truth.
     pub async fn from_join_url(p: crate::share::url_parse::ParsedPadUrl) -> anyhow::Result<Self> {
-        let mut app = Self::from_mode(Mode::Untitled)?;
         let handles = crate::share::network::connect(&p.remote_base, &p.pad_id)
             .await
             .map_err(|e| anyhow::anyhow!("connect: {}", e.message))?;
+        Self::from_join_handles(&p, handles).await
+    }
+
+    /// [`Self::from_join_url`] for a connection made by the caller.
+    pub async fn from_join_handles(
+        p: &crate::share::url_parse::ParsedPadUrl,
+        handles: crate::share::network::NetworkHandles,
+    ) -> anyhow::Result<Self> {
+        let mut app = Self::from_mode(Mode::Untitled)?;
         app.attach_share(
             &p.remote_base,
             &p.pad_id,
@@ -475,14 +504,68 @@ impl App {
         Ok(app)
     }
 
+    /// Start connecting to `pad_id` on `remote` in the background. The
+    /// editor keeps running; [`Self::poll_connecting`] finishes the share
+    /// when the connection is up, or shows why it failed.
     pub async fn start_share_with_pad_id(
         &mut self,
         remote: &str,
         pad_id: &str,
     ) -> anyhow::Result<()> {
-        let handles = crate::share::network::connect(remote, pad_id)
-            .await
-            .map_err(|e| anyhow::anyhow!("connect: {}", e.message))?;
+        if let Some(old) = self.connecting.take() {
+            old.task.abort();
+        }
+        let (r, p) = (remote.to_string(), pad_id.to_string());
+        let task = tokio::spawn(async move { crate::share::network::connect(&r, &p).await });
+        self.connecting = Some(Connecting {
+            remote_base: remote.to_string(),
+            pad_id: pad_id.to_string(),
+            task,
+        });
+        self.state = AppState::FlashMessage(format!(
+            "Connecting to {}... (Alt-S cancels)",
+            remote.trim_end_matches('/')
+        ));
+        Ok(())
+    }
+
+    /// Finish a background connect started by
+    /// [`Self::start_share_with_pad_id`] once it has ended.
+    pub async fn poll_connecting(&mut self) -> anyhow::Result<()> {
+        if !self
+            .connecting
+            .as_ref()
+            .is_some_and(|c| c.task.is_finished())
+        {
+            return Ok(());
+        }
+        let Some(c) = self.connecting.take() else {
+            return Ok(());
+        };
+        match c.task.await {
+            Ok(Ok(handles)) => self.finish_share(&c.remote_base, &c.pad_id, handles).await,
+            Ok(Err(e)) => {
+                self.state = AppState::FlashMessage(format!(
+                    "Could not share: {}. Still editing locally.",
+                    e.message
+                ));
+                Ok(())
+            }
+            Err(_) => {
+                self.state = AppState::FlashMessage(
+                    "Could not share: the connection attempt failed. Still editing locally.".into(),
+                );
+                Ok(())
+            }
+        }
+    }
+
+    async fn finish_share(
+        &mut self,
+        remote: &str,
+        pad_id: &str,
+        handles: crate::share::network::NetworkHandles,
+    ) -> anyhow::Result<()> {
         if crate::share::collision::would_collide(&handles.initial_text)
             && !self.buffer.text().is_empty()
         {
@@ -544,7 +627,7 @@ impl App {
         let mut outbound = crate::share::outbound::OutboundQueue::new(handles.outbound_tx);
         if seed_with_local && !self.buffer.text().is_empty() && handles.initial_text.is_empty() {
             let cs = crate::share::bridge::changeset_for_insert("", 0, &self.buffer.text());
-            outbound.send(cs)?;
+            outbound.send_edit(cs);
         }
 
         let mut authors = std::collections::HashSet::new();
@@ -700,7 +783,7 @@ impl App {
                     };
                     let pre = pre_text.expect("captured when shared");
                     let cs = crate::share::bridge::changeset_for_replace(&pre, start, &from, &to);
-                    share.outbound.send(cs)?;
+                    share.outbound.send_edit(cs);
                 }
                 self.buffer.move_cursor_to(saved_cursor);
                 self.state = AppState::Editing;
@@ -774,7 +857,7 @@ impl App {
                             actual_pos,
                             &actual_text,
                         );
-                        share.outbound.send(cs)?;
+                        share.outbound.send_edit(cs);
                     }
                 }
             }
@@ -877,4 +960,103 @@ fn short_random_pad_id() -> String {
         t /= chars.len() as u128;
     }
     out
+}
+
+#[cfg(test)]
+mod share_failure_tests {
+    //! A share that fails to start, or whose connection goes away, leaves the
+    //! editor running with the text intact.
+    use super::*;
+    use crate::share::outbound::OutboundQueue;
+
+    fn app(dir: &std::path::Path) -> App {
+        App::from_mode_in(Mode::Untitled, dir).unwrap()
+    }
+
+    #[tokio::test]
+    async fn typing_after_the_connection_closed_keeps_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+        drop(rx);
+        let (_events, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_presence, presence_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async { Some("connection lost: reset".to_string()) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        app.share = Some(ShareState {
+            pad_id: "p".into(),
+            remote_base: "http://127.0.0.1:1".into(),
+            author_id: "a.me".into(),
+            outbound: OutboundQueue::new(tx),
+            events_rx,
+            presence_rx,
+            net_task: task,
+            authors: Default::default(),
+        });
+
+        app.handle(KeyAction::InsertChar('a'))
+            .await
+            .expect("typing must not end the editor");
+        app.drain_share_channels().unwrap();
+        app.handle(KeyAction::InsertChar('b')).await.unwrap();
+
+        assert_eq!(app.buffer.text(), "ab");
+        assert!(app.share.is_none(), "sharing stops");
+    }
+
+    #[tokio::test]
+    async fn stopped_share_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_events, events_rx) = tokio::sync::mpsc::unbounded_channel();
+        let (_presence, presence_rx) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(async { Some("connection lost: reset".to_string()) });
+        while !task.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        app.share = Some(ShareState {
+            pad_id: "p".into(),
+            remote_base: "http://127.0.0.1:1".into(),
+            author_id: "a.me".into(),
+            outbound: OutboundQueue::new(tx),
+            events_rx,
+            presence_rx,
+            net_task: task,
+            authors: Default::default(),
+        });
+        app.drain_share_channels().unwrap();
+        let AppState::FlashMessage(msg) = &app.state else {
+            panic!("expected a message");
+        };
+        assert!(msg.contains("connection lost: reset"), "{msg}");
+    }
+
+    #[tokio::test]
+    async fn share_to_an_unreachable_remote_keeps_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.buffer.insert_str("keep me");
+        app.start_share_with_pad_id("http://127.0.0.1:1", "x")
+            .await
+            .expect("starting a share must not fail the editor");
+        // The editor keeps handling keys while the connect runs.
+        app.handle(KeyAction::Right).await.unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            while app.connecting.is_some() {
+                app.poll_connecting().await.unwrap();
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("connect finishes");
+        let AppState::FlashMessage(msg) = &app.state else {
+            panic!("expected a message");
+        };
+        assert!(msg.starts_with("Could not share"), "{msg}");
+        assert!(app.share.is_none());
+        assert_eq!(app.buffer.text(), "keep me");
+    }
 }

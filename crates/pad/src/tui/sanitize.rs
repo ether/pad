@@ -40,6 +40,22 @@ pub fn for_terminal(s: &str) -> std::borrow::Cow<'_, str> {
     std::borrow::Cow::Owned(s.chars().filter(|c| !needs_stripping(*c)).collect())
 }
 
+/// [`for_terminal`] for a one-line message built from text we do not
+/// control (server errors, names from a directory): also drops newlines and
+/// tabs, and cuts it to 500 chars.
+pub fn for_message(s: &str) -> String {
+    const MAX: usize = 500;
+    let mut out: String = s
+        .chars()
+        .filter(|c| !needs_stripping(*c) && *c != '\n' && *c != '\t')
+        .take(MAX)
+        .collect();
+    if s.chars().filter(|c| !needs_stripping(*c)).count() > MAX {
+        out.push_str("...");
+    }
+    out
+}
+
 fn needs_stripping(c: char) -> bool {
     if c == '\n' || c == '\t' {
         return false;

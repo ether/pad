@@ -194,16 +194,44 @@ fn xform(
     ))
 }
 
+/// How long each step of joining a pad (cookie fetch, websocket connect,
+/// handshake) may take before [`connect`] gives up.
+pub const CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
 pub async fn connect(remote_base: &str, pad_id: &str) -> Result<NetworkHandles, ConnectError> {
-    let cookie = TungsteniteSocket::fetch_pad_cookie(remote_base, pad_id)
-        .await
-        .map_err(|e| ConnectError {
-            message: format!("cookie fetch: {e}"),
-        })?;
+    connect_within(remote_base, pad_id, CONNECT_TIMEOUT).await
+}
+
+/// [`connect`] with each step limited to `limit`, so a server that accepts
+/// the connection and then stalls cannot hang the caller.
+pub async fn connect_within(
+    remote_base: &str,
+    pad_id: &str,
+    limit: std::time::Duration,
+) -> Result<NetworkHandles, ConnectError> {
+    async fn step<T, E: std::fmt::Display>(
+        what: &str,
+        limit: std::time::Duration,
+        fut: impl std::future::Future<Output = Result<T, E>>,
+    ) -> Result<T, ConnectError> {
+        match tokio::time::timeout(limit, fut).await {
+            Ok(Ok(v)) => Ok(v),
+            Ok(Err(e)) => Err(ConnectError {
+                message: format!("{what}: {e}"),
+            }),
+            Err(_) => Err(ConnectError {
+                message: format!("{what}: no answer within {}s", limit.as_secs_f32()),
+            }),
+        }
+    }
+    let cookie = step(
+        "cookie fetch",
+        limit,
+        TungsteniteSocket::fetch_pad_cookie(remote_base, pad_id),
+    )
+    .await?;
     let mut socket = TungsteniteSocket::new(remote_base, Some(cookie));
-    socket.connect().await.map_err(|e| ConnectError {
-        message: format!("ws connect: {e}"),
-    })?;
+    step("ws connect", limit, socket.connect()).await?;
 
     let mut session = PadSession::new(
         Box::new(socket),
@@ -213,9 +241,7 @@ pub async fn connect(remote_base: &str, pad_id: &str) -> Result<NetworkHandles, 
             protocol_version: 2,
         },
     );
-    session.handshake().await.map_err(|e| ConnectError {
-        message: format!("handshake: {e}"),
-    })?;
+    step("handshake", limit, session.handshake()).await?;
 
     Ok(spawn(session))
 }

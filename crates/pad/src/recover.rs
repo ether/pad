@@ -162,8 +162,7 @@ pub fn run_restore(state_root: &Path) -> anyhow::Result<()> {
     if input.eq_ignore_ascii_case("q") {
         return Ok(());
     }
-    let idx: usize = input.parse()?;
-    let chosen = &snaps[idx - 1];
+    let chosen = pick(&snaps, input)?;
     let contents = fs::read_to_string(&chosen.path)?;
     println!("Snapshot content (paste into a fresh pad with `pad` to recover):");
     println!("----------");
@@ -199,18 +198,67 @@ pub fn run(state_root: &Path) -> anyhow::Result<()> {
     if input.eq_ignore_ascii_case("q") {
         return Ok(());
     }
-    let idx: usize = input.parse()?;
-    let chosen = &candidates[idx - 1];
+    let chosen = pick(&candidates, input)?;
     let sc = SidecarHandle::reattach(state_root, &chosen.buffer_id)?;
-    let buf = replay_into_buffer(&sc)?;
+    let out = write_recovered(&sc, &std::env::current_dir()?)?;
+    println!("Recovered text written to:");
     println!(
-        "Recovered {} chars. Re-open with:",
-        buf.text().chars().count()
+        "  {}",
+        crate::tui::sanitize::for_message(&out.display().to_string())
     );
-    if let Some(p) = chosen.file_path.as_ref() {
-        println!("  pad {}", p.display());
-    } else {
-        println!("  pad   # (then save with ^O to give it a name)");
-    }
+    println!("Open it with `pad <path>`; the original file is unchanged.");
     Ok(())
+}
+
+/// The entry the user picked by its 1-based number.
+fn pick<'a, T>(items: &'a [T], input: &str) -> anyhow::Result<&'a T> {
+    input
+        .parse::<usize>()
+        .ok()
+        .and_then(|i| i.checked_sub(1))
+        .and_then(|i| items.get(i))
+        .ok_or_else(|| anyhow::anyhow!("no entry {input:?}"))
+}
+
+/// Replay `sc`'s pending log and write the result to a new file: next to
+/// the original as `<name>.recovered` (then `.recovered-1`, ...), or
+/// `pad-recovered-<id>.txt` in `untitled_dir` for an untitled buffer. Never
+/// overwrites an existing file. Returns the path written.
+pub fn write_recovered(sc: &SidecarHandle, untitled_dir: &Path) -> anyhow::Result<PathBuf> {
+    use std::io::Write;
+    let buf = replay_into_buffer(sc)?;
+    let base = match sc.file_path() {
+        Some(p) => {
+            let mut name = p.file_name().unwrap_or_default().to_os_string();
+            name.push(".recovered");
+            p.with_file_name(name)
+        }
+        None => {
+            let id = sc.buffer_id().simple().to_string();
+            untitled_dir.join(format!("pad-recovered-{}.txt", &id[..12]))
+        }
+    };
+    for n in 0..100 {
+        let path = if n == 0 {
+            base.clone()
+        } else {
+            let mut name = base.file_name().unwrap_or_default().to_os_string();
+            name.push(format!("-{n}"));
+            base.with_file_name(name)
+        };
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+        {
+            Ok(mut f) => {
+                f.write_all(buf.text().as_bytes())?;
+                f.sync_all()?;
+                return Ok(path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    anyhow::bail!("could not find a free name next to {}", base.display())
 }
