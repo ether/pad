@@ -74,24 +74,60 @@ impl OutboundQueue {
     /// received when it sent `remote`; edits sent after those are rebased
     /// past `remote` here, the same way the network task rebases them when
     /// they reach it.
+    ///
+    /// On error nothing changes: the pending edits and the seen count stay
+    /// as they were.
     pub fn rebase_remote(
         &mut self,
         remote: &Changeset,
         net_received: u64,
     ) -> anyhow::Result<Changeset> {
-        // Count it even if the rebase fails: the network task numbers every
-        // remote it forwards, and the two counts must stay in step.
-        self.seen += 1;
-        self.drop_received(net_received);
+        let (x, rebased) = self.rebased_past(remote, net_received)?;
+        self.commit(net_received, rebased);
+        Ok(x)
+    }
+
+    /// [`Self::rebase_remote`], then apply the result to `buffer`. The queue
+    /// only changes if the buffer took the remote, so a failure leaves the
+    /// pending edits and the buffer consistent with each other.
+    pub fn apply_remote(
+        &mut self,
+        remote: &Changeset,
+        net_received: u64,
+        buffer: &mut crate::buffer::Buffer,
+    ) -> anyhow::Result<()> {
+        let (x, rebased) = self.rebased_past(remote, net_received)?;
+        crate::share::inbound::apply_rebased(buffer, &x)?;
+        self.commit(net_received, rebased);
+        Ok(())
+    }
+
+    /// The remote rebased past the pending edits the network task had not
+    /// received, and those edits rebased past the remote.
+    fn rebased_past(
+        &self,
+        remote: &Changeset,
+        net_received: u64,
+    ) -> anyhow::Result<(Changeset, VecDeque<(u64, Changeset)>)> {
         let mut x = remote.clone();
         let mut rebased = VecDeque::with_capacity(self.pending.len());
-        for (n, local) in &self.pending {
-            let local_after = ot::follow(&x, local).map_err(|e| anyhow::anyhow!("{e}"))?;
-            x = ot::follow(local, &x).map_err(|e| anyhow::anyhow!("{e}"))?;
+        for (n, local) in self.pending.iter().filter(|(n, _)| *n > net_received) {
+            // The server puts the remote's text first on a tie; see
+            // `ot::follow_with_order`.
+            let local_after =
+                ot::follow_with_order(&x, local, false).map_err(|e| anyhow::anyhow!("{e}"))?;
+            x = ot::follow_with_order(local, &x, true).map_err(|e| anyhow::anyhow!("{e}"))?;
             rebased.push_back((*n, local_after));
         }
+        Ok((x, rebased))
+    }
+
+    fn commit(&mut self, net_received: u64, rebased: VecDeque<(u64, Changeset)>) {
+        // The network task numbers every remote it forwards, and the two
+        // counts must stay in step.
+        self.seen += 1;
+        self.drop_received(net_received);
         self.pending = rebased;
-        Ok(x)
     }
 
     /// Tell the network task how many remote changesets have been applied.

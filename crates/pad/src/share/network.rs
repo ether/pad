@@ -36,7 +36,8 @@ pub struct NetworkHandles {
     pub outbound_tx: mpsc::UnboundedSender<AppMsg>,
     pub events_rx: mpsc::UnboundedReceiver<NetEvent>,
     pub presence_rx: mpsc::UnboundedReceiver<PresenceEvent>,
-    pub task: tokio::task::JoinHandle<()>,
+    /// Ends with why the session stopped, or `None` when the App closed it.
+    pub task: tokio::task::JoinHandle<Option<String>>,
     pub author_id: String,
     pub rev: u32,
     pub initial_text: String,
@@ -179,11 +180,18 @@ fn concat_inserts(a: &Changeset, b: &Changeset) -> Option<Changeset> {
 
 /// Rebase a remote changeset `x` and a local changeset `local` (both based on
 /// the same text) past each other. Returns `(x after local, local after x)`.
+///
+/// When both insert at the same spot, `x`'s text goes first: that is what
+/// the server does when it rebases `local` past `x` (see
+/// `ot::follow_with_order`), so the text here matches the pad.
 fn xform(
     x: &Changeset,
     local: &Changeset,
 ) -> etherpad_client::error::Result<(Changeset, Changeset)> {
-    Ok((ot::follow(local, x)?, ot::follow(x, local)?))
+    Ok((
+        ot::follow_with_order(local, x, true)?,
+        ot::follow_with_order(x, local, false)?,
+    ))
 }
 
 pub async fn connect(remote_base: &str, pad_id: &str) -> Result<NetworkHandles, ConnectError> {
@@ -293,6 +301,9 @@ fn spawn(session: PadSession) -> NetworkHandles {
         // forward on each new outbound (idle batching) but is capped at
         // `oldest_queued_at + max_wait_ms`.
         let mut next_send_allowed = tokio::time::Instant::now();
+        // Why the loop ended, for the App. `None` when the App closed the
+        // session itself.
+        let mut stop_reason: Option<String> = None;
         'run: loop {
             // Fold the queue first so the deadline-arm sees a single
             // entry and the outbound-arm's tail-merge has the chance to
@@ -338,9 +349,16 @@ fn spawn(session: PadSession) -> NetworkHandles {
                     };
                     unseen.retain(|(n, _)| *n > seen);
                     for (_, x) in unseen.iter_mut() {
-                        let Ok((x2, cs2)) = xform(x, &cs) else { break 'run };
-                        *x = x2;
-                        cs = cs2;
+                        match xform(x, &cs) {
+                            Ok((x2, cs2)) => {
+                                *x = x2;
+                                cs = cs2;
+                            }
+                            Err(e) => {
+                                stop_reason = Some(format!("could not rebase a local edit: {e}"));
+                                break 'run;
+                            }
+                        }
                     }
                     received += 1;
                     // Try to merge into the queue tail.
@@ -375,8 +393,17 @@ fn spawn(session: PadSession) -> NetworkHandles {
                 }
                 _ = tokio::time::sleep_until(deadline), if ready_to_send => {
                     if let Some(next) = queue.pop_front() {
-                        let next = crate::share::bridge::canonicalize(&next, &server_text);
-                        if session.send_changeset(&next).await.is_err() { break; }
+                        let next = match crate::share::bridge::canonicalize(&next, &server_text) {
+                            Ok(next) => next,
+                            Err(e) => {
+                                stop_reason = Some(format!("local edit does not fit the pad: {e}"));
+                                break;
+                            }
+                        };
+                        if let Err(e) = session.send_changeset(&next).await {
+                            stop_reason = Some(format!("send failed: {e}"));
+                            break;
+                        }
                         in_flight = Some(next);
                         // Reset for next batch: clear oldest_queued_at
                         // (will be re-set when next outbound arrives)
@@ -393,18 +420,25 @@ fn spawn(session: PadSession) -> NetworkHandles {
                             // `remote` is based on the server text before our
                             // in-flight changeset; rebase it (and them) in
                             // send order.
-                            let Ok(text) = ot::apply(&remote, &server_text) else { break };
-                            server_text = text;
-                            let mut x = remote;
-                            if let Some(f) = in_flight.as_mut() {
-                                let Ok((x2, f2)) = xform(&x, f) else { break };
-                                x = x2;
-                                *f = f2;
+                            match ot::apply(&remote, &server_text) {
+                                Ok(text) => server_text = text,
+                                Err(e) => {
+                                    stop_reason = Some(format!("remote change does not fit the pad: {e}"));
+                                    break;
+                                }
                             }
-                            for q in queue.iter_mut() {
-                                let Ok((x2, q2)) = xform(&x, q) else { break 'run };
-                                x = x2;
-                                *q = q2;
+                            let mut x = remote;
+                            for f in in_flight.iter_mut().chain(queue.iter_mut()) {
+                                match xform(&x, f) {
+                                    Ok((x2, f2)) => {
+                                        x = x2;
+                                        *f = f2;
+                                    }
+                                    Err(e) => {
+                                        stop_reason = Some(format!("could not rebase past a remote change: {e}"));
+                                        break 'run;
+                                    }
+                                }
                             }
                             forwarded += 1;
                             unseen.push_back((forwarded, x.clone()));
@@ -413,8 +447,13 @@ fn spawn(session: PadSession) -> NetworkHandles {
                         }
                         Ok(etherpad_client::session::InboundEvent::AckCommit { .. }) => {
                             if let Some(f) = in_flight.take() {
-                                let Ok(text) = ot::apply(&f, &server_text) else { break };
-                                server_text = text;
+                                match ot::apply(&f, &server_text) {
+                                    Ok(text) => server_text = text,
+                                    Err(e) => {
+                                        stop_reason = Some(format!("accepted edit does not fit the pad: {e}"));
+                                        break;
+                                    }
+                                }
                             }
                             let _ = events_tx.send(NetEvent::Synced { net_received: received });
                             // Don't send immediately — let the deadline
@@ -431,12 +470,16 @@ fn spawn(session: PadSession) -> NetworkHandles {
                             let _ = presence_tx.send(PresenceEvent::Leave { author_id });
                         }
                         Ok(_) => {}
-                        Err(_) => break,
+                        Err(e) => {
+                            stop_reason = Some(format!("connection lost: {e}"));
+                            break;
+                        }
                     }
                 }
             }
         }
         let _ = session.disconnect().await;
+        stop_reason
     });
 
     NetworkHandles {
@@ -700,6 +743,16 @@ mod rebase_tests {
         }
     }
 
+    impl Harness {
+        /// Delete `n` chars at char offset `pos` of the local buffer.
+        fn delete_at(&mut self, pos: u32, n: usize) {
+            let deleted: String = self.buffer.chars().skip(pos as usize).take(n).collect();
+            let cs = crate::share::bridge::changeset_for_delete(&self.buffer, pos, deleted);
+            self.buffer = ot::apply(&cs, &self.buffer).unwrap();
+            self.app.send(cs).unwrap();
+        }
+    }
+
     fn new_changes(rev: u32, cs: &str) -> Value {
         json!({"type": "NEW_CHANGES", "newRev": rev, "changeset": cs})
     }
@@ -770,5 +823,72 @@ mod rebase_tests {
         assert_eq!(*base_rev, 2);
         assert_eq!(wire, "Z:d>1|1=4=2*0+1$C");
         assert_eq!(ot::apply(cs, &server_text).unwrap(), h.buffer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn queued_delete_is_rebased_past_a_remote_insert_before_it() {
+        let mut h = start().await;
+        // Delete "el" from "hello", then another author inserts "X" at the
+        // start of the pad before our delete is sent.
+        h.delete_at(5, 2);
+        h.server_sends(new_changes(1, "Z:a>1+1$X"));
+        h.app_handles_event().await;
+        assert_eq!(h.buffer, "Xone\nhlo\n");
+
+        let sent = h.user_changes().await;
+        assert_eq!(sent.len(), 1);
+        let (base_rev, cs, _) = &sent[0];
+        assert_eq!(*base_rev, 1);
+        assert_eq!(ot::apply(cs, "Xone\nhello\n").unwrap(), h.buffer);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_spot_insert_while_in_flight_matches_the_server_order() {
+        let mut h = start().await;
+        // Our "A" at offset 4 is sent; before the server commits it, another
+        // author's "X" at the same offset is committed (rev 1). The server
+        // rebases ours with Etherpad's follow, which puts "X" first.
+        h.type_at(4, "A");
+        let sent = h.user_changes().await;
+        assert_eq!(sent.len(), 1);
+        let first = sent[0].1.clone();
+        let remote = "Z:a>1|1=4+1$X";
+        h.server_sends(new_changes(1, remote));
+        h.app_handles_event().await;
+        h.server_sends(json!({"type": "ACCEPT_COMMIT", "newRev": 2}));
+        h.app_handles_event().await;
+        let x = parse(remote).unwrap();
+        let server_text = ot::apply(
+            &ot::follow_with_order(&x, &first, false).unwrap(),
+            &ot::apply(&x, BASE).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(server_text, "one\nXAhello\n");
+        assert_eq!(h.buffer, server_text);
+
+        // A later edit has to apply to the server's text as it really is.
+        h.type_at(6, "B");
+        let sent = h.user_changes().await;
+        assert_eq!(sent.len(), 2);
+        let (base_rev, cs, _) = &sent[1];
+        assert_eq!(*base_rev, 2);
+        assert_eq!(ot::apply(cs, &server_text).unwrap(), "one\nXABhello\n");
+        assert_eq!(h.buffer, "one\nXABhello\n");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn task_reports_why_it_stopped() {
+        let h = start().await;
+        // A remote changeset for a 3-char text while the pad has 10 chars.
+        h.server_sends(new_changes(1, "Z:3>1+1$X"));
+        let reason = tokio::time::timeout(Duration::from_secs(5), h.handles.task)
+            .await
+            .expect("task ends")
+            .expect("task does not panic")
+            .expect("a reason");
+        assert!(
+            reason.contains("remote change does not fit"),
+            "unexpected reason: {reason}"
+        );
     }
 }

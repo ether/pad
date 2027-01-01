@@ -59,9 +59,25 @@ fn char_prefix(s: &str, char_count: u32) -> &str {
 /// `ot::follow` works on chars only and leaves every rebased keep/delete with
 /// `lines: 0`, which Etherpad rejects ("not in canonical form"). Attributes
 /// are dropped, as everywhere in this module.
-pub fn canonicalize(cs: &Changeset, old_text: &str) -> Changeset {
+///
+/// Errors if `cs` does not fit `old_text`: a different `old_len`, ops that
+/// run past its end, or inserts that run past the char bank.
+pub fn canonicalize(cs: &Changeset, old_text: &str) -> anyhow::Result<Changeset> {
     let old: Vec<char> = old_text.chars().collect();
     let bank: Vec<char> = cs.char_bank.chars().collect();
+    if cs.old_len as usize != old.len() {
+        anyhow::bail!(
+            "changeset expects {} chars, text has {}",
+            cs.old_len,
+            old.len()
+        );
+    }
+    let slice = |chars: &[char], from: usize, n: usize, what: &str| -> anyhow::Result<String> {
+        from.checked_add(n)
+            .and_then(|end| chars.get(from..end))
+            .map(|c| c.iter().collect())
+            .ok_or_else(|| anyhow::anyhow!("changeset runs past the end of its {what}"))
+    };
     let (mut pos, mut bank_pos) = (0usize, 0usize);
     let mut ops = Vec::new();
     let (mut keep, mut del, mut ins) = (String::new(), String::new(), String::new());
@@ -78,7 +94,7 @@ pub fn canonicalize(cs: &Changeset, old_text: &str) -> Changeset {
                 if !del.is_empty() || !ins.is_empty() {
                     flush_changes(&mut ops, &mut del, &mut ins);
                 }
-                keep.extend(&old[pos..pos + n]);
+                keep.push_str(&slice(&old, pos, n, "text")?);
                 pos += n;
             }
             OpCode::Delete | OpCode::Insert => {
@@ -87,22 +103,22 @@ pub fn canonicalize(cs: &Changeset, old_text: &str) -> Changeset {
                     keep.clear();
                 }
                 if matches!(op.opcode, OpCode::Delete) {
-                    del.extend(&old[pos..pos + n]);
+                    del.push_str(&slice(&old, pos, n, "text")?);
                     pos += n;
                 } else {
-                    ins.extend(&bank[bank_pos..bank_pos + n]);
+                    ins.push_str(&slice(&bank, bank_pos, n, "char bank")?);
                     bank_pos += n;
                 }
             }
         }
     }
     flush_changes(&mut ops, &mut del, &mut ins);
-    Changeset {
+    Ok(Changeset {
         old_len: cs.old_len,
         net_delta: cs.net_delta,
         ops,
         char_bank: cs.char_bank.clone(),
-    }
+    })
 }
 
 /// Build a Changeset that inserts `text` at char offset `pos` in the document
@@ -170,5 +186,39 @@ pub fn changeset_for_delete(old_text: &str, pos: u32, deleted_text: String) -> C
         net_delta: -(deleted_chars as i64),
         ops,
         char_bank: String::new(),
+    }
+}
+
+#[cfg(test)]
+mod canonicalize_tests {
+    use super::*;
+    use etherpad_client::changeset::parser::parse;
+
+    #[test]
+    fn rejects_a_changeset_for_different_text() {
+        let cs = parse("Z:5>1=5+1$x").unwrap();
+        assert!(canonicalize(&cs, "ab\n").is_err());
+    }
+
+    #[test]
+    fn rejects_an_insert_past_the_bank() {
+        let cs = parse("Z:3>3=1+3$x").unwrap();
+        assert!(canonicalize(&cs, "ab\n").is_err());
+    }
+
+    #[test]
+    fn rejects_a_delete_past_the_end() {
+        let cs = parse("Z:3<5=1-5$").unwrap();
+        assert!(canonicalize(&cs, "ab\n").is_err());
+    }
+
+    #[test]
+    fn rebuilds_line_counts() {
+        let cs = parse("Z:6>1=4+1$x").unwrap();
+        let c = canonicalize(&cs, "ab\ncd\n").unwrap();
+        assert_eq!(
+            etherpad_client::changeset::serializer::serialize(&c),
+            "Z:6>1|1=3=1+1$x"
+        );
     }
 }

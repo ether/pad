@@ -19,12 +19,8 @@ pub struct ShareState {
     pub outbound: OutboundQueue,
     pub events_rx: mpsc::UnboundedReceiver<network::NetEvent>,
     pub presence_rx: mpsc::UnboundedReceiver<network::PresenceEvent>,
-    pub net_task: JoinHandle<()>,
+    pub net_task: JoinHandle<Option<String>>,
     pub authors: std::collections::HashSet<String>,
-    /// Set to true once we've surfaced the "network task died" FlashMessage
-    /// for the current session — drain runs every tick and we don't want to
-    /// keep spamming the message ribbon.
-    pub disconnected_notified: bool,
 }
 
 impl ShareState {
@@ -38,5 +34,57 @@ impl ShareState {
 
     pub fn unshare(self) {
         self.net_task.abort();
+    }
+
+    /// Apply what the network task has sent since the last call: remote
+    /// changes go into `buffer`, presence updates into `authors`.
+    ///
+    /// Returns why sharing has to stop, if it does: a remote change that
+    /// does not apply to `buffer` (the local text no longer matches the
+    /// pad, so later edits would land in the wrong place), or the network
+    /// task having ended.
+    pub fn drain(&mut self, buffer: &mut crate::buffer::Buffer) -> Option<String> {
+        // Remote changesets and "edits received" marks arrive on one channel
+        // in the order the network task produced them; handle them in that
+        // order so each remote is rebased past exactly the edits the network
+        // task had not received yet.
+        let mut applied_remote = false;
+        let mut stop = None;
+        while let Ok(ev) = self.events_rx.try_recv() {
+            match ev {
+                network::NetEvent::Synced { net_received } => {
+                    self.outbound.drop_received(net_received);
+                }
+                network::NetEvent::Remote { cs, net_received } => {
+                    if let Err(e) = self.outbound.apply_remote(&cs, net_received, buffer) {
+                        stop = Some(format!("a remote change did not apply: {e}"));
+                        break;
+                    }
+                    applied_remote = true;
+                }
+            }
+        }
+        if applied_remote {
+            self.outbound.report_seen();
+        }
+        while let Ok(p) = self.presence_rx.try_recv() {
+            match p {
+                network::PresenceEvent::Join { author_id, .. } => {
+                    self.authors.insert(author_id);
+                }
+                network::PresenceEvent::Leave { author_id } => {
+                    self.authors.remove(&author_id);
+                }
+            }
+        }
+        if stop.is_none() && self.net_task.is_finished() {
+            use futures_util::FutureExt;
+            stop = Some(match (&mut self.net_task).now_or_never() {
+                Some(Ok(Some(reason))) => reason,
+                Some(Err(e)) if e.is_panic() => "the network task crashed".into(),
+                _ => "the server closed the session".into(),
+            });
+        }
+        stop
     }
 }

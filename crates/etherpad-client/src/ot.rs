@@ -328,10 +328,65 @@ pub fn inverse(cs: &Changeset, text: &str) -> Result<Changeset> {
 /// Tiebreaker (when both `a` and `b` Insert at the same logical position):
 /// whichever changeset has the lexicographically smaller serialized form wins
 /// the left position. This is symmetric — `follow(a,b)` and `follow(b,a)` agree.
-/// Etherpad's JS reference uses author-ID lexicographic order instead; without
-/// author IDs at this level we use the changeset bytes. Plan 1 conformance
-/// fixtures (Task 14) will surface any cases where this diverges from JS.
+/// It is not the order an Etherpad server picks; use [`follow_with_order`]
+/// when the result has to match what the server does.
 pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
+    use crate::changeset::serializer::serialize;
+    let a_wins_left = serialize(a) <= serialize(b);
+    follow_impl(a, b, Tiebreak::Fixed { a_wins_left })
+}
+
+/// Transform `b` to apply after `a`, breaking insert ties the way Etherpad's
+/// `Changeset.follow(a, b, reverseInsertOrder)` does: an insert that does not
+/// start with `\n` goes before one that does, and otherwise `a`'s insert goes
+/// first unless `reverse_insert_order` is set.
+///
+/// An Etherpad server rebases a client's changeset `c` past a revision `r`
+/// committed before it with `follow(r, c, false)`, so `r`'s text lands
+/// first. To rebase a local edit and a remote revision past each other the
+/// same way, use `follow_with_order(remote, local, false)` for the local
+/// edit and `follow_with_order(local, remote, true)` for the remote.
+pub fn follow_with_order(
+    a: &Changeset,
+    b: &Changeset,
+    reverse_insert_order: bool,
+) -> Result<Changeset> {
+    follow_impl(
+        a,
+        b,
+        Tiebreak::Etherpad {
+            reverse_insert_order,
+        },
+    )
+}
+
+#[derive(Clone, Copy)]
+enum Tiebreak {
+    Fixed { a_wins_left: bool },
+    Etherpad { reverse_insert_order: bool },
+}
+
+impl Tiebreak {
+    /// Whether `a`'s insert goes before `b`'s, given the first char of each.
+    fn a_first(self, a_first: Option<char>, b_first: Option<char>) -> bool {
+        match self {
+            Tiebreak::Fixed { a_wins_left } => a_wins_left,
+            Tiebreak::Etherpad {
+                reverse_insert_order,
+            } => {
+                let a_nl = a_first == Some('\n');
+                let b_nl = b_first == Some('\n');
+                if a_nl != b_nl {
+                    !a_nl
+                } else {
+                    !reverse_insert_order
+                }
+            }
+        }
+    }
+}
+
+fn follow_impl(a: &Changeset, b: &Changeset, tiebreak: Tiebreak) -> Result<Changeset> {
     if a.old_len != b.old_len {
         return Err(ClientError::ApplyChangeset(format!(
             "follow length mismatch: {} vs {}",
@@ -339,15 +394,14 @@ pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
         )));
     }
 
-    use crate::changeset::serializer::serialize;
-    let a_wins_left = serialize(a) <= serialize(b);
-
     let mut out_ops: Vec<Op> = Vec::new();
     let mut out_bank = String::new();
 
     let mut a_iter = OpStream::new(&a.ops);
     let mut b_iter = OpStream::new(&b.ops);
 
+    let a_bank: Vec<char> = a.char_bank.chars().collect();
+    let mut a_bank_cursor = 0usize;
     let b_bank: Vec<char> = b.char_bank.chars().collect();
     let mut b_bank_cursor = 0usize;
 
@@ -357,7 +411,7 @@ pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
         match (a_op, b_op) {
             (None, None) => break,
             (None, Some(b)) => {
-                emit_b_op(&mut out_ops, &mut out_bank, &b, &b_bank, &mut b_bank_cursor);
+                emit_b_op(&mut out_ops, &mut out_bank, &b, &b_bank, &mut b_bank_cursor)?;
                 b_iter.advance(b.chars);
             }
             (Some(_), None) => {
@@ -376,6 +430,9 @@ pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
                         }
                         OpCode::Delete => {}
                     }
+                    if a.opcode == OpCode::Insert {
+                        a_bank_cursor += a.chars as usize;
+                    }
                     let take = a.chars;
                     a_iter.advance(take);
                 }
@@ -384,7 +441,11 @@ pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
                 (OpCode::Insert, OpCode::Insert) => {
                     // Both clients want to insert at the same logical position.
                     // Tiebreaker decides who lands first.
-                    if a_wins_left {
+                    let a_first = tiebreak.a_first(
+                        a_bank.get(a_bank_cursor).copied(),
+                        b_bank.get(b_bank_cursor).copied(),
+                    );
+                    if a_first {
                         push_op(
                             &mut out_ops,
                             Op {
@@ -394,11 +455,12 @@ pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
                                 attribs: vec![],
                             },
                         );
+                        a_bank_cursor += a.chars as usize;
                         let take = a.chars;
                         a_iter.advance(take);
                     } else {
                         let take = b.chars;
-                        emit_b_op(&mut out_ops, &mut out_bank, &b, &b_bank, &mut b_bank_cursor);
+                        emit_b_op(&mut out_ops, &mut out_bank, &b, &b_bank, &mut b_bank_cursor)?;
                         b_iter.advance(take);
                     }
                 }
@@ -412,12 +474,13 @@ pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
                             attribs: vec![],
                         },
                     );
+                    a_bank_cursor += a.chars as usize;
                     let take = a.chars;
                     a_iter.advance(take);
                 }
                 (_, OpCode::Insert) => {
                     let take = b.chars;
-                    emit_b_op(&mut out_ops, &mut out_bank, &b, &b_bank, &mut b_bank_cursor);
+                    emit_b_op(&mut out_ops, &mut out_bank, &b, &b_bank, &mut b_bank_cursor)?;
                     b_iter.advance(take);
                 }
                 (OpCode::Keep, OpCode::Keep) => {
@@ -474,13 +537,15 @@ pub fn follow(a: &Changeset, b: &Changeset) -> Result<Changeset> {
     })
 }
 
+/// Copy `b` into the output. Only inserts take chars from the bank: a
+/// delete's chars come from the document, so its bank share is empty.
 fn emit_b_op(
     out_ops: &mut Vec<Op>,
     out_bank: &mut String,
     b: &Op,
     b_bank: &[char],
     b_bank_cursor: &mut usize,
-) {
+) -> Result<()> {
     push_op(
         out_ops,
         Op {
@@ -490,13 +555,18 @@ fn emit_b_op(
             attribs: b.attribs.clone(),
         },
     );
-    if matches!(b.opcode, OpCode::Insert | OpCode::Delete) {
+    if b.opcode == OpCode::Insert {
         let n = b.chars as usize;
-        for c in &b_bank[*b_bank_cursor..*b_bank_cursor + n] {
-            out_bank.push(*c);
-        }
+        let chars = b_bank_cursor
+            .checked_add(n)
+            .and_then(|end| b_bank.get(*b_bank_cursor..end))
+            .ok_or_else(|| {
+                ClientError::ApplyChangeset("insert consumes past end of char bank".into())
+            })?;
+        out_bank.extend(chars);
         *b_bank_cursor += n;
     }
+    Ok(())
 }
 
 fn push_op(out: &mut Vec<Op>, op: Op) {

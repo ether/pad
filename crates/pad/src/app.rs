@@ -163,71 +163,25 @@ impl App {
     }
 
     fn drain_share_channels(&mut self) -> anyhow::Result<()> {
-        // Take share out, drain, put back — avoids overlapping borrows of self.
-        let Some(mut share) = self.share.take() else {
+        let Some(share) = self.share.as_mut() else {
             return Ok(());
         };
-        // Detect a network-task death (server-side disconnect, socket close,
-        // serializer panic, etc.) before draining channels. Without this,
-        // the task can die in the background and the editor keeps appearing
-        // to work locally — typing fills the rope, every outbound send sees
-        // the channel as closed but the user has no idea their edits aren't
-        // reaching the server. Surface a flash so the failure mode is at
-        // least visible.
-        if share.net_task.is_finished() && !share.disconnected_notified {
-            share.disconnected_notified = true;
-            self.state = AppState::FlashMessage(
-                "Disconnected from pad — server closed the session. \
-                 Edits stay local until you reconnect."
-                    .into(),
-            );
+        if share.outbound.pending_len() > 50 && !share.events_rx.is_empty() {
+            let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
         }
-        // Remote changesets and "edits received" marks arrive on one channel
-        // in the order the network task produced them; handle them in that
-        // order so each remote is rebased past exactly the edits the network
-        // task had not received yet.
-        let mut applied_remote = false;
-        while let Ok(ev) = share.events_rx.try_recv() {
-            match ev {
-                crate::share::network::NetEvent::Synced { net_received } => {
-                    share.outbound.drop_received(net_received);
-                }
-                crate::share::network::NetEvent::Remote { cs, net_received } => {
-                    applied_remote = true;
-                    if share.outbound.pending_len() > 50 {
-                        let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
-                    }
-                    // Be defensive: a length-mismatch from `follow` means our
-                    // local view drifted from the server's. Snapshot
-                    // pre-merge, log, and skip the bad remote rather than
-                    // crash the editor.
-                    let res = share
-                        .outbound
-                        .rebase_remote(&cs, net_received)
-                        .and_then(|x| crate::share::inbound::apply_rebased(&mut self.buffer, &x));
-                    if let Err(e) = res {
-                        let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
-                        self.state = AppState::FlashMessage(format!(
-                            "Remote change skipped (OT mismatch): {e}. pre-merge snapshot saved.",
-                        ));
-                    }
-                }
+        // When the local text and the pad can no longer be kept in step,
+        // or the connection is gone, stop sharing instead of sending edits
+        // that would land in the wrong place. The buffer keeps everything
+        // typed so far.
+        if let Some(reason) = share.drain(&mut self.buffer) {
+            if let Some(share) = self.share.take() {
+                share.unshare();
             }
+            let _ = self.sidecar.pre_merge_snapshot(&self.buffer);
+            self.state = AppState::FlashMessage(format!(
+                "Sharing stopped: {reason}. Edits stay local; save to keep them."
+            ));
         }
-        if applied_remote {
-            share.outbound.report_seen();
-        }
-        while let Ok(p) = share.presence_rx.try_recv() {
-            match p {
-                crate::share::network::PresenceEvent::Join { author_id, .. } => {
-                    share.authors.insert(author_id);
-                }
-                crate::share::network::PresenceEvent::Leave { author_id } => {
-                    share.authors.remove(&author_id);
-                }
-            }
-        }
-        self.share = Some(share);
         Ok(())
     }
 
@@ -608,7 +562,6 @@ impl App {
             presence_rx: handles.presence_rx,
             net_task: handles.task,
             authors,
-            disconnected_notified: false,
         });
         // When joining a URL the user already has the URL — don't slam a
         // full-screen QR at them. M-Q (Alt-Q) reshows it on demand.
