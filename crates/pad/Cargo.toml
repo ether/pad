@@ -54,6 +54,8 @@ ratatui = { workspace = true }
 crossterm = { version = "0.29", features = ["event-stream"] }
 ropey = { workspace = true }
 uuid = { workspace = true }
+getrandom = "0.4"
+percent-encoding = "2"
 dirs = { workspace = true }
 clap = { workspace = true }
 anyhow = { workspace = true }

@@ -23,13 +23,61 @@ pub struct ShareState {
     pub authors: std::collections::HashSet<String>,
 }
 
+/// `<remote_base>/p/<pad_id>`, with the pad id percent-encoded as a path
+/// segment.
+pub fn pad_url(remote_base: &str, pad_id: &str) -> String {
+    format!(
+        "{}/p/{}",
+        remote_base.trim_end_matches('/'),
+        percent_encoding::utf8_percent_encode(pad_id, PAD_ID_ENCODE)
+    )
+}
+
+/// Everything except unreserved URL chars (RFC 3986) is encoded.
+const PAD_ID_ENCODE: &percent_encoding::AsciiSet = &percent_encoding::NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
+/// A new pad id: `<stem>-<random>` or just `<random>`. The random part has
+/// 128 bits from the OS random source, so a pad cannot be found by
+/// guessing its name. The stem keeps letters, digits, `-` and `_` from
+/// `stem`, at most 27 of them: Etherpad accepts pad ids of up to 50 chars.
+pub fn new_pad_id(stem: Option<&str>) -> anyhow::Result<String> {
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).map_err(|e| anyhow::anyhow!("random pad id: {e}"))?;
+    let mut n = u128::from_le_bytes(bytes);
+    const ALPHABET: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789";
+    let base = ALPHABET.len() as u128;
+    // 22 digits of base 57 cover 2^128.
+    let mut random = String::with_capacity(22);
+    for _ in 0..22 {
+        random.push(ALPHABET[(n % base) as usize] as char);
+        n /= base;
+    }
+    let mut clean = String::new();
+    for c in stem.unwrap_or("").chars() {
+        if clean.chars().count() >= 27 {
+            break;
+        }
+        if c.is_ascii_alphanumeric() || c == '_' {
+            clean.push(c);
+        } else if !clean.ends_with('-') {
+            clean.push('-');
+        }
+    }
+    let clean = clean.trim_matches('-');
+    Ok(if clean.is_empty() {
+        random
+    } else {
+        format!("{clean}-{random}")
+    })
+}
+
 impl ShareState {
     pub fn share_url(&self) -> String {
-        format!(
-            "{}/p/{}",
-            self.remote_base.trim_end_matches('/'),
-            self.pad_id
-        )
+        pad_url(&self.remote_base, &self.pad_id)
     }
 
     pub fn unshare(self) {

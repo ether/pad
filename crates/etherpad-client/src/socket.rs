@@ -120,8 +120,21 @@ pub mod tungstenite_socket {
         /// Etherpad (post-GDPR-PR3) which validates that cookie on the
         /// socket.io handshake.
         pub async fn fetch_pad_cookie(base_url: &str, pad_id: &str) -> Result<String> {
-            let url = format!("{}/p/{}", base_url.trim_end_matches('/'), pad_id);
+            // The pad id is one path segment; `Url` percent-encodes it.
+            let mut parsed = url::Url::parse(base_url)
+                .map_err(|e| ClientError::Socket(format!("bad url {base_url}: {e}")))?;
+            parsed
+                .path_segments_mut()
+                .map_err(|_| ClientError::Socket(format!("bad url {base_url}")))?
+                .pop_if_empty()
+                .push("p")
+                .push(pad_id);
+            let url = parsed.to_string();
+            // An https remote must not hand the cookie over plain http, so
+            // redirects to http are refused.
             let client = reqwest::Client::builder()
+                .https_only(parsed.scheme() == "https")
+                .timeout(std::time::Duration::from_secs(30))
                 .build()
                 .map_err(|e| ClientError::Socket(format!("reqwest build: {e}")))?;
             let resp = client

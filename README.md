@@ -20,7 +20,8 @@ pad https://pad.example.com/p/standup     # join a remote pad
 - `Ctrl-K` cut / `Ctrl-U` uncut / `Ctrl-R` insert-file / `Ctrl-O` save / `Ctrl-X` exit / `Ctrl-G` help / `Ctrl-C` cursor-position.
 - Multi-line bracketed paste, `\r\n` / `\r` line-ending normalization, auto-scroll keeps the caret visible.
 - Optional real-time collab when given a `https://<etherpad-host>/p/<padId>` URL: window title shows `<padId> @ <host>`, status bar shows the full URL, M-S re-opens the share overlay (URL + QR), M-A toggles author colors.
-- Soft-wrap rendering, line numbers via `Ctrl-C`, on-disk crash recovery via a per-session sidecar (`pad --recover`).
+- Sharing a local buffer with M-S asks before the first upload to each remote, then creates a pad named `<file-stem>-<random>`; the random part has 128 bits, so the pad cannot be found by guessing the file name. If the connection drops, pad keeps editing locally and says why.
+- Soft-wrap rendering, line numbers via `Ctrl-C`, on-disk crash recovery via a per-session sidecar (`pad --recover` writes the recovered text to `<file>.recovered`).
 
 ## Real-time collab caveats
 
@@ -108,7 +109,7 @@ Live-DOM verification via Playwright + a headless Chromium attached to the pad U
 PAD_DIAG_LOG=/tmp/pad-diag.log pad https://pad-dev.etherpad.org/p/<id>
 ```
 
-Logs every outbound wire (changeset, baseRev, old_len, net_delta) and every inbound message to the file. Useful for "my edit didn't propagate" / "the browser sees scrambled text" investigations.
+Logs every outbound wire (changeset, baseRev, old_len, net_delta) and every inbound message to the file. Useful for "my edit didn't propagate" / "the browser sees scrambled text" investigations. The file is created readable by you only, and pad will not write through a symlink. The log holds pad text, so delete it when you are done.
 
 ## License
 

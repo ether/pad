@@ -28,6 +28,11 @@ pub enum AppState {
         pad_id: String,
     },
     SharePadNamePrompt(String),
+    /// Asks before the first upload of a buffer to `remote`.
+    ConsentPrompt {
+        remote: String,
+        message: String,
+    },
     ShareOverlay {
         url: String,
         qr: String,
@@ -62,6 +67,8 @@ pub struct App {
     pub share: Option<ShareState>,
     pub pending_share: Option<PendingShare>,
     pub connecting: Option<Connecting>,
+    /// Where `config.json` lives. Tests point it at a temp dir.
+    pub config_dir: PathBuf,
     pub show_authors: bool,
     quit_requested: bool,
 }
@@ -101,6 +108,7 @@ impl App {
             share: None,
             pending_share: None,
             connecting: None,
+            config_dir: paths::config_root(),
             show_authors: false,
             quit_requested: false,
         })
@@ -134,6 +142,9 @@ impl App {
                     "[E]dit existing  [D]ifferent name  [C]ancel",
                 )),
                 AppState::SharePadNamePrompt(input) => Some(("Pad name", input.as_str())),
+                AppState::ConsentPrompt { message, .. } => {
+                    Some(("Share this buffer?", message.as_str()))
+                }
                 _ => None,
             };
             let show_help = matches!(self.state, AppState::HelpOverlay);
@@ -215,6 +226,7 @@ impl App {
             AppState::InsertFilePrompt(_) => self.handle_insert_file(action),
             AppState::CollisionPrompt { .. } => self.handle_collision(action).await,
             AppState::SharePadNamePrompt(_) => self.handle_share_pad_name(action).await,
+            AppState::ConsentPrompt { .. } => self.handle_consent(action).await,
             AppState::ShareOverlay { .. } => {
                 self.state = AppState::Editing;
                 Box::pin(self.handle_editing(action)).await
@@ -407,6 +419,21 @@ impl App {
                 } else {
                     let remote = self.persisted_remote();
                     match remote {
+                        Some(r) if !self.remote_consented(&r) => {
+                            let plain = if r.starts_with("http://") {
+                                " The connection is not encrypted."
+                            } else {
+                                ""
+                            };
+                            self.state = AppState::ConsentPrompt {
+                                message: format!(
+                                    "Uploads it to {}; anyone with the link can read it.{plain} \
+                                     [Y]es  [N]o",
+                                    crate::tui::sanitize::for_message(&r)
+                                ),
+                                remote: r,
+                            };
+                        }
                         Some(r) => self.start_share(&r).await?,
                         None => {
                             self.state = AppState::FlashMessage(
@@ -441,7 +468,35 @@ impl App {
     }
 
     fn persisted_remote(&self) -> Option<String> {
-        crate::config::Config::load().ok().and_then(|c| c.remote)
+        crate::config::Config::load_from(&self.config_dir)
+            .ok()
+            .and_then(|c| c.remote)
+    }
+
+    fn remote_consented(&self, remote: &str) -> bool {
+        crate::config::Config::load_from(&self.config_dir)
+            .is_ok_and(|c| c.consented_remotes.iter().any(|r| r == remote))
+    }
+
+    async fn handle_consent(&mut self, action: KeyAction) -> anyhow::Result<()> {
+        let prev = std::mem::replace(&mut self.state, AppState::Editing);
+        let AppState::ConsentPrompt { remote, .. } = prev else {
+            return Ok(());
+        };
+        match action {
+            KeyAction::InsertChar('y') | KeyAction::InsertChar('Y') => {
+                let mut cfg = crate::config::Config::load_from(&self.config_dir)?;
+                if !cfg.consented_remotes.contains(&remote) {
+                    cfg.consented_remotes.push(remote.clone());
+                }
+                cfg.save_to(&self.config_dir)?;
+                self.start_share(&remote).await
+            }
+            _ => {
+                self.state = AppState::FlashMessage("Not shared.".into());
+                Ok(())
+            }
+        }
     }
 
     /// Compute the host terminal's window title. Format:
@@ -469,16 +524,19 @@ impl App {
         format!("pad — {}", basename)
     }
 
-    fn derive_pad_id(&self) -> String {
-        self.file_path
+    /// The file's stem plus 128 random bits, so a shared pad cannot be
+    /// found by guessing the file name.
+    fn derive_pad_id(&self) -> anyhow::Result<String> {
+        let stem = self
+            .file_path
             .as_ref()
             .and_then(|p| p.file_stem())
-            .map(|s| s.to_string_lossy().to_string())
-            .unwrap_or_else(short_random_pad_id)
+            .map(|s| s.to_string_lossy().to_string());
+        crate::share::new_pad_id(stem.as_deref())
     }
 
     pub async fn start_share(&mut self, remote: &str) -> anyhow::Result<()> {
-        let pad_id = self.derive_pad_id();
+        let pad_id = self.derive_pad_id()?;
         self.start_share_with_pad_id(remote, &pad_id).await
     }
 
@@ -642,7 +700,7 @@ impl App {
         let mut authors = std::collections::HashSet::new();
         authors.insert(handles.author_id.clone());
 
-        let url = format!("{}/p/{}", remote_base.trim_end_matches('/'), pad_id);
+        let url = crate::share::pad_url(remote_base, pad_id);
         let qr = crate::share::qr::ansi(&url);
 
         self.share = Some(ShareState {
@@ -953,24 +1011,6 @@ impl App {
     }
 }
 
-fn short_random_pad_id() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let chars: Vec<char> = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789"
-        .chars()
-        .collect();
-    let mut out = String::with_capacity(12);
-    let mut t = ts;
-    for _ in 0..12 {
-        out.push(chars[(t as usize) % chars.len()]);
-        t /= chars.len() as u128;
-    }
-    out
-}
-
 #[cfg(test)]
 mod share_failure_tests {
     //! A share that fails to start, or whose connection goes away, leaves the
@@ -1080,5 +1120,70 @@ mod share_failure_tests {
         let title = app.window_title();
         assert!(!title.chars().any(|c| c.is_control()), "{title:?}");
         assert!(title.ends_with("a]52;c;aGk=b.txt"), "{title:?}");
+    }
+
+    fn config_with_remote(dir: &std::path::Path, remote: &str, consented: bool) {
+        let cfg = crate::config::Config {
+            remote: Some(remote.into()),
+            consented_remotes: if consented {
+                vec![remote.into()]
+            } else {
+                vec![]
+            },
+            telemetry: false,
+        };
+        cfg.save_to(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn first_share_to_a_remote_asks_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.config_dir = dir.path().join("config");
+        config_with_remote(&app.config_dir, "http://127.0.0.1:1", false);
+        app.buffer.insert_str("private notes");
+
+        app.handle(KeyAction::Share).await.unwrap();
+        assert!(matches!(app.state, AppState::ConsentPrompt { .. }));
+        assert!(app.connecting.is_none(), "nothing is sent before a yes");
+
+        app.handle(KeyAction::InsertChar('n')).await.unwrap();
+        assert!(app.connecting.is_none());
+        let cfg = crate::config::Config::load_from(&app.config_dir).unwrap();
+        assert!(cfg.consented_remotes.is_empty());
+
+        app.handle(KeyAction::Share).await.unwrap();
+        app.handle(KeyAction::InsertChar('y')).await.unwrap();
+        let c = app.connecting.as_ref().expect("connecting after a yes");
+        assert!(c.pad_id.len() >= 22, "{}", c.pad_id);
+        let cfg = crate::config::Config::load_from(&app.config_dir).unwrap();
+        assert_eq!(
+            cfg.consented_remotes,
+            vec!["http://127.0.0.1:1".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn consented_remote_shares_without_asking() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = app(dir.path());
+        app.config_dir = dir.path().join("config");
+        config_with_remote(&app.config_dir, "http://127.0.0.1:1", true);
+        app.handle(KeyAction::Share).await.unwrap();
+        assert!(app.connecting.is_some());
+    }
+
+    #[test]
+    fn file_pad_ids_are_not_the_bare_file_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let path = work.path().join("notes.md");
+        std::fs::write(&path, "x").unwrap();
+        let app = App::from_mode_in(Mode::OpenFile(path), dir.path()).unwrap();
+        let a = app.derive_pad_id().unwrap();
+        let b = app.derive_pad_id().unwrap();
+        assert_ne!(a, b);
+        let suffix = a.strip_prefix("notes-").expect("keeps the stem");
+        assert_eq!(suffix.len(), 22);
     }
 }

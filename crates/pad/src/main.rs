@@ -40,6 +40,9 @@ async fn run() -> anyhow::Result<()> {
                 "Connecting to {}...",
                 pad::tui::sanitize::for_message(&parsed.remote_base)
             );
+            if parsed.remote_base.starts_with("http://") {
+                eprintln!("Note: this pad uses http://, so its text is sent unencrypted.");
+            }
             let handles = pad::share::network::connect(&parsed.remote_base, &parsed.pad_id)
                 .await
                 .map_err(|e| anyhow::anyhow!("connect: {}", e.message))?;
