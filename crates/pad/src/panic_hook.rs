@@ -48,7 +48,14 @@ pub fn file_sink(crash_dir: std::path::PathBuf) -> PanicSink {
             .unwrap_or(0);
         let _ = std::fs::create_dir_all(&crash_dir);
         let path = crash_dir.join(format!("crash-{ts}.log"));
-        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&path) {
+        let mut opts = OpenOptions::new();
+        opts.create(true).append(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        if let Ok(mut f) = opts.open(&path) {
             let _ = writeln!(f, "{s}");
             let _ = f.sync_data();
         }

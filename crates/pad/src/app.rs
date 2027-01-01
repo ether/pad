@@ -19,6 +19,8 @@ pub enum AppState {
         to: String,
     },
     GotoLinePrompt(String),
+    /// Save As named a file that already exists.
+    OverwritePrompt(PathBuf),
     InsertFilePrompt(String),
     HelpOverlay,
     FlashMessage(String),
@@ -82,6 +84,7 @@ impl App {
     pub fn from_mode_in(mode: Mode, state_root: &std::path::Path) -> anyhow::Result<Self> {
         let state_root = state_root.to_path_buf();
         std::fs::create_dir_all(&state_root)?;
+        crate::buffer::sidecar::prune_empty(&state_root);
         let (buffer, sidecar, file_path, file_label) = match mode {
             Mode::Untitled => {
                 let sc = SidecarHandle::new_untitled(&state_root)?;
@@ -135,6 +138,7 @@ impl App {
                 AppState::ReplaceFromPrompt(input) => Some(("Search (to replace)", input.as_str())),
                 AppState::ReplaceToPrompt { to, .. } => Some(("Replacement", to.as_str())),
                 AppState::GotoLinePrompt(input) => Some(("Goto line", input.as_str())),
+                AppState::OverwritePrompt(_) => Some(("File exists. Overwrite? (Y/N)", "")),
                 AppState::InsertFilePrompt(input) => Some(("File to insert", input.as_str())),
                 AppState::FlashMessage(msg) => Some(("", msg.as_str())),
                 AppState::CollisionPrompt { .. } => Some((
@@ -188,6 +192,9 @@ impl App {
                 _ = &mut tick => {}
             }
         }
+        // Clean exit: nothing is left to recover, so remove the sidecar
+        // unless it holds snapshots.
+        let _ = self.sidecar.remove_if_empty();
         Ok(())
     }
 
@@ -223,6 +230,7 @@ impl App {
             AppState::ReplaceFromPrompt(_) => self.handle_replace_from(action),
             AppState::ReplaceToPrompt { .. } => self.handle_replace_to(action),
             AppState::GotoLinePrompt(_) => self.handle_goto_line(action),
+            AppState::OverwritePrompt(_) => self.handle_overwrite_prompt(action),
             AppState::InsertFilePrompt(_) => self.handle_insert_file(action),
             AppState::CollisionPrompt { .. } => self.handle_collision(action).await,
             AppState::SharePadNamePrompt(_) => self.handle_share_pad_name(action).await,
@@ -735,12 +743,11 @@ impl App {
                     return Ok(());
                 }
                 let path = PathBuf::from(input.clone());
-                self.buffer.save_to_file(&path)?;
-                self.pending_log.truncate()?;
-                self.sidecar.set_file_path(path.clone())?;
-                self.file_path = Some(path.clone());
-                self.file_label = path.display().to_string();
-                self.state = AppState::Editing;
+                if path.exists() && self.file_path.as_ref() != Some(&path) {
+                    self.state = AppState::OverwritePrompt(path);
+                    return Ok(());
+                }
+                self.save_as(path)?;
             }
             KeyAction::InsertChar(c) => input.push(c),
             KeyAction::Backspace => {
@@ -750,6 +757,30 @@ impl App {
             _ => {}
         }
         Ok(())
+    }
+
+    fn save_as(&mut self, path: PathBuf) -> anyhow::Result<()> {
+        self.buffer.save_to_file(&path)?;
+        self.pending_log.truncate()?;
+        self.sidecar.set_file_path(path.clone())?;
+        self.file_path = Some(path.clone());
+        self.file_label = path.display().to_string();
+        self.state = AppState::Editing;
+        Ok(())
+    }
+
+    fn handle_overwrite_prompt(&mut self, action: KeyAction) -> anyhow::Result<()> {
+        let prev = std::mem::replace(&mut self.state, AppState::Editing);
+        let AppState::OverwritePrompt(path) = prev else {
+            return Ok(());
+        };
+        match action {
+            KeyAction::InsertChar('y') | KeyAction::InsertChar('Y') => self.save_as(path),
+            _ => {
+                self.state = AppState::SaveAsPrompt(path.display().to_string());
+                Ok(())
+            }
+        }
     }
 
     fn handle_dirty_prompt(&mut self, action: KeyAction) -> anyhow::Result<()> {
@@ -764,6 +795,9 @@ impl App {
                 }
             }
             KeyAction::InsertChar('n') | KeyAction::InsertChar('N') => {
+                // The user chose to drop the changes: drop the keystroke log
+                // that holds them too.
+                self.pending_log.truncate()?;
                 self.quit_requested = true;
             }
             KeyAction::Exit => self.state = AppState::Editing,
@@ -1185,5 +1219,28 @@ mod share_failure_tests {
         assert_ne!(a, b);
         let suffix = a.strip_prefix("notes-").expect("keeps the stem");
         assert_eq!(suffix.len(), 22);
+    }
+
+    #[tokio::test]
+    async fn save_as_over_an_existing_file_asks_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let work = tempfile::tempdir().unwrap();
+        let other = work.path().join("other.txt");
+        std::fs::write(&other, "keep").unwrap();
+        let mut app = app(dir.path());
+        app.buffer.insert_str("new");
+        app.state = AppState::SaveAsPrompt(other.display().to_string());
+
+        app.handle(KeyAction::InsertChar('\n')).await.unwrap();
+        assert!(matches!(app.state, AppState::OverwritePrompt(_)));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+
+        app.handle(KeyAction::InsertChar('n')).await.unwrap();
+        assert!(matches!(app.state, AppState::SaveAsPrompt(_)));
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "keep");
+
+        app.handle(KeyAction::InsertChar('\n')).await.unwrap();
+        app.handle(KeyAction::InsertChar('y')).await.unwrap();
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), "new");
     }
 }

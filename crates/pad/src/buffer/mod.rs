@@ -438,9 +438,13 @@ impl Buffer {
         }
     }
 
+    /// Save to `path` without a window where the file is half written: the
+    /// text goes to a temp file in the same directory, is synced, and then
+    /// renamed over the target. A symlink is followed (the target is
+    /// replaced, not the link), and an existing file keeps its permissions.
     pub fn save_to_file(&mut self, path: &Path) -> anyhow::Result<()> {
         let text = self.serialize_for_save();
-        std::fs::write(path, text).map_err(|e| anyhow::anyhow!("write failed: {e}"))?;
+        write_atomic(path, text.as_bytes()).map_err(|e| anyhow::anyhow!("write failed: {e}"))?;
         self.mark_clean();
         Ok(())
     }
@@ -618,4 +622,48 @@ impl Buffer {
         self.pref_col = self.cursor.col;
         self.dirty = true;
     }
+}
+
+fn write_atomic(path: &Path, data: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let target = if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        std::fs::canonicalize(path)?
+    } else {
+        path.to_path_buf()
+    };
+    let dir = match target.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let name = target
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "file".into());
+    let perms = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    for n in 0..100u32 {
+        let tmp = dir.join(format!(".{name}.pad-save-{}-{n}", std::process::id()));
+        let mut f = match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        };
+        let res = (|| {
+            f.write_all(data)?;
+            f.sync_all()?;
+            if let Some(p) = &perms {
+                std::fs::set_permissions(&tmp, p.clone())?;
+            }
+            drop(f);
+            std::fs::rename(&tmp, &target)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+        return res;
+    }
+    Err(std::io::Error::other("no free temp file name"))
 }
