@@ -20,7 +20,13 @@ fn recovered_text_is_written_next_to_the_file() {
     .unwrap();
 
     let out = write_recovered(&sc, work.path()).unwrap();
-    assert_eq!(out, work.path().join("notes.txt.recovered"));
+    // Compare canonical forms: temp dirs can sit behind a symlink (macOS
+    // /var -> /private/var).
+    let real_dir = std::fs::canonicalize(work.path()).unwrap();
+    assert_eq!(
+        std::fs::canonicalize(&out).unwrap(),
+        real_dir.join("notes.txt.recovered")
+    );
     assert_eq!(
         std::fs::read_to_string(&out).unwrap(),
         "saved and unsaved\n"
@@ -29,7 +35,10 @@ fn recovered_text_is_written_next_to_the_file() {
 
     // A second recovery does not overwrite the first.
     let out2 = write_recovered(&sc, work.path()).unwrap();
-    assert_eq!(out2, work.path().join("notes.txt.recovered-1"));
+    assert_eq!(
+        std::fs::canonicalize(&out2).unwrap(),
+        real_dir.join("notes.txt.recovered-1")
+    );
 }
 
 #[test]
